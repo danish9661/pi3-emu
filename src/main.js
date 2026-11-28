@@ -1,4 +1,7 @@
 import './styles.css';
+// Classic-script JIT glue: must define globalThis.Pi3Jit before the
+// wasm-bindgen core is imported (its js_namespace externs resolve to it).
+import './jit-glue.js';
 
 // Pi 3 (BCM2837) emulator demo — pi-cpu core (cpu/, Rust -> wasm) as the
 // only CPU. All device models live inside the core's Bus; the page only
@@ -144,6 +147,12 @@ async function loadCore() {
   await mod.default();
   PiEmu = mod.PiEmu;
   PiSmp = mod.PiSmp;
+  // wasm-JIT host functions + linear memory for src/jit-glue.js.
+  try {
+    globalThis.pi3_step_one = mod.pi3_step_one;
+    globalThis.pi3_tlb_fill = mod.pi3_tlb_fill;
+    globalThis.__pi3WasmMemory = mod.wasm_memory();
+  } catch (_) { /* JIT stays unavailable; interpreter path unchanged */ }
 }
 
 // ---- emulator state ----
@@ -184,6 +193,12 @@ const VIRTUAL_TIME = (() => {
   try { return new URLSearchParams(location.search).get('vt') === '1'; } catch (_) { return false; }
 })();
 const VIRTUAL_IPS = 262144;
+// Experimental wasm-emitting JIT (off by default). ?wasmjit=1 opts in;
+// every unsupported instruction falls back to the interpreter inside the
+// generated block, so the default path stays byte-identical.
+const WASM_JIT = (() => {
+  try { return new URLSearchParams(location.search).get('wasmjit') === '1'; } catch (_) { return false; }
+})();
 // M117 Linux-path clock rate. The bare-metal guests above keep the
 // tiny 262144 ips (their goldens depend on it: a 4096-slice is
 // exactly 15625 us). Linux needs the REAL Pi 3 rate: measured
@@ -391,6 +406,8 @@ async function bootProg(name, { slice = SLICE_INSNS } = {}) {
   const bytes = new Uint8Array(await resp.arrayBuffer());
   pi = new PiEmu();
   pi.load_elf(bytes);
+  // load_elf() replaces Runner — enable AFTER loading.
+  if (WASM_JIT) { try { pi.jit_enable(true); } catch (_) {} }
   pi.set_slice(slice);
   if (VIRTUAL_TIME) pi.set_vt_ips(VIRTUAL_IPS);
   lastWall = performance.now();
@@ -420,6 +437,8 @@ async function bootPiLinux() {
   pi.set_slice(SLICE_INSNS);
   pi.set_vt_ips(LINUX_IPS);
   const entry = pi.load_linux(kernel, dtb, initrd);
+  // load_linux() replaces Runner — enable AFTER loading.
+  if (WASM_JIT) { try { pi.jit_enable(true); } catch (_) {} }
   lastWall = performance.now();
   lastFault = null;
   lastFaultText = null;
@@ -480,6 +499,12 @@ function updateStats() {
       // for ~2B insns between bursts — without this the tab reads
       // as "stuck"). chars comes from takeConsole accounting.
       row += `<span><span class="k">boot</span> ${(stats.insns / 1e6).toFixed(1)}M insns / ${stats.chars} chars</span>`;
+    }
+    if (WASM_JIT) {
+      try {
+        const js = pi.jit_stats();
+        row += `<span><span class="k">jit</span> ${js[0]} blk / ${js[1]} call / ${js[2]} bail / ${js[3]} insn</span>`;
+      } catch (_) {}
     }
   }
   statsEl.innerHTML =

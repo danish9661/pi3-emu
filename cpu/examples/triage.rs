@@ -36,7 +36,11 @@ fn main() {
     let kern_end: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(22505969);
     let budget: u64 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(200000);
     let slice: u64 = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(4096);
-    let data = std::fs::read("public/linux/qemu-system-aarch64.data").expect("read .data");
+    // PI3_DATA lets a candidate rootfs (.data) be tested without touching
+    // the live shipped image (M121 /dev/console experiment).
+    let data_path = std::env::var("PI3_DATA")
+        .unwrap_or_else(|_| "public/linux/qemu-system-aarch64.data".into());
+    let data = std::fs::read(data_path).expect("read .data");
     let (dtb, rest) = data.split_at(dtb_end);
     let (kernel, initrd) = rest.split_at(kern_end - dtb_end);
     let mut bus = Bus::new();
@@ -55,6 +59,9 @@ fn main() {
     // before it runs `/bin/sh`, so without this the boot stops at the
     // console prompt and the shell is never exercised.
     let key = std::env::var("PI3_KEY").ok().map(|k| k.as_bytes()[0]);
+    // PI3_KEYS works on its own: the chunked key loop must run for a
+    // multi-byte schedule even when no single PI3_KEY byte was given.
+    let keys_env = std::env::var("PI3_KEYS").ok();
     // PI3_STUCK=<chunks>: dump the register file + memory around
     // x0/x1/x22 when the pc has been unchanged for that many chunks.
     let stuck_k: Option<u64> = std::env::var("PI3_STUCK").ok().and_then(|v| v.parse().ok());
@@ -67,7 +74,7 @@ fn main() {
     if every == 0 {
         // With a key schedule the loop must stay chunked so the byte is
         // pushed while init is actually waiting at the console.
-        if key.is_some() {
+        if key.is_some() || keys_env.is_some() {
             // PI3_SCANPA=<hex>: poll a PA every chunk and log when it
             // changes, with the pc — catches writes that bypass every
             // instrumented path (the ash trap[] phantom at 0x13ce678).
@@ -78,7 +85,7 @@ fn main() {
             // RX FIFO, one byte per 20M-insn boundary (sequential —
             // the shell reads them as a typed command). Overrides the
             // repeated single byte of PI3_KEY when both are set.
-            let keys: Vec<u8> = std::env::var("PI3_KEYS").ok()
+            let keys: Vec<u8> = keys_env.clone()
                 .map(|s| s.into_bytes())
                 .unwrap_or_else(|| vec![key.unwrap()]);
             // PI3_KEYAT=<n>: start the key schedule at insn n (0 = from
@@ -194,6 +201,14 @@ fn main() {
             .collect();
         for l in lines.iter().skip(lines.len().saturating_sub(8)) {
             println!("tail\t{}", &l[..l.len().min(120)]);
+        }
+        // Full console dump for post-boot forensics (askfirst, rcS, etc.).
+        if std::env::var("PI3_CONSOLE_DUMP").is_ok() {
+            println!("CONSOLE_BEGIN\n{}CONSOLE_END", c);
+        }
+        if std::env::var("PI3_UARTTRACE").is_ok() {
+            println!("uart\timsc/pending/fifo={:?} ic_en2=0x{:x} daif=0x{:x}",
+                bus.uart_rx_state_pub(), bus.ic_en2_pub(), cpu.daif);
         }
     }
     // M57 post-MMU trace: re-run step-by-step from reset and dump the

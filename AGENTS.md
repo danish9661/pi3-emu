@@ -3047,6 +3047,24 @@ rows come from `aarch64-none-elf-as`, never hand-hex.
   vector.
 
 
+### M121/M122 — measured speed wins, wasm-JIT experiment, and the still-open shell prompt (DONE, uncommitted)
+
+**Speed, by execution (best-of-5 interleaved, pinned core; machine was noisy so only large wins were accepted):**
+- `Bus::write` still called `std::env::var("PI3_PAWATCH")` on **every RAM store** in both MMU-off and MMU-on paths — the M118 per-instruction `getenv` bug one level down. Replaced with a `OnceLock` parser (`pawatch_range()`), behavior-identical (env is fixed at process start). 20M kernel: 0.608s → 0.445s (**33 → 45 MIPS, +27%**, consistent in all five pairs).
+- `Runner::jit_run` re-fetched 16 words via `Bus::read` on every hot block entry even when the block was already cached/failed (`Jit::compile` checks those first). Skipping the fetch when known gives **+15%** on the compute loop (best 47.6 → 54.6 MIPS).
+- `#[inline(always)]` on `translate_ap` was tried and **reverted** (best +8%, median worse, loadavg 17 — inside noise). Do not retry it.
+- All pins held: 20M `pc=0xffffffc008fadee4 x0=0x4b400 fault=null` at slices 4096 **and** 65536; smoke 25/25, fuzzer 1218/1218 (interpreter + `--jit`), simd-diff 309/309, mmu-tlb 18/18, browser pw-verify 29/29 + pw-pi-linux 8/8.
+
+**Wasm JIT first slice (experiment, default OFF — measured net loss, do not enable for speed):**
+- New `cpu/src/jit_wasm.rs` (wasm32-only) emits tiny WebAssembly modules for hot backward-branch targets after 32 hits. Region discovery compiles up to 8 basic blocks / 64 guest insns in one function with a `loop`/nested-`block` dispatcher; intra-region direct branches become wasm `br`, so no JS return per loop back-edge. Integer add/sub/mov/adr/adrp + unsigned-offset W/X LDR/STR are native; everything else calls `env.pi3_step_one` (status 0 continue, 1 re-dispatch, 2 bail). Memory uses a 128-entry page-delta micro-TLB in `Bus` (`jit_utlb_*`, filled only by the authoritative `translate_ap` with an `in_ram` check), with 4K-cross guards; watches/census/audit disable the fast path via `jit_fast_ok()`.
+- New `src/jit-glue.js` compiles/slices modules from the core's linear memory (`Pi3Jit.{jit_compile,jit_call,jit_reset,jit_stats}`); `cpu/src/wasm.rs` exports `pi3_step_one`, `pi3_tlb_fill`, `wasm_memory` and `PiEmu::{jit_enable,jit_reset,jit_stats}`; `src/main.js` has `?wasmjit=1` (off by default) and a JIT stats column. Export ABI `f(cpu,bus,ram,utlb,budget)->i32`. BSD-3 attribution to `danish9661/sbc-emu` in the new files.
+- **Measured in-browser (upython REPL):** 180 blocks, ~3.5 guest insns per generated call, zero page errors — but **31.6 MIPS vs 49.3 MIPS interpreter**, a net loss. Reason: most instructions still fall back to `pi3_step_one`, and a JS↔wasm call every ~3.5 insns costs more than the saved decode. Keep `?wasmjit=0` as default; a real win needs a wider emittable subset (flags/SIMD/LDP/STP) and fewer host calls, or compile in a worker. `test/wasm-jit-cases.mjs` is the differential harness (SKIPs until a per-case API exists).
+- Integration bugs found and fixed by execution: JS glue must pass `env.memory`; wasm locals must be declared as contiguous type groups matching the `L_*` indices (7 i64 then 5 i32); `i64.store32` is opcode `0x3e` (align 2), not `0x3c`; wasm `loop`/`block` block type is byte `0x40`.
+
+**M121 shell prompt — still open, honestly:** the post-M120 tree reaches `Please press Enter` (1) but never `~ #` (0) at 7B, 20B and 3.2B instructions, with zero segfaults/panics. An SVC trace shows busybox init looping in `ioctl(TCGETS)`/`read(0,…,1)` at EL0; UART IMSC is `0x80` (RXIM off) and the RX FIFO is empty when sampled. Late key injection (`PI3_KEYS`/`PI3_KEYAT` around 2.468B), and injecting `/dev/console`, `/dev/tty`, `/dev/ttyAMA0`, `/dev/ttyS0` into a **candidate** rootfs both failed — the device nodes made it worse (`Please press Enter` disappeared), so the **live `.data` was NOT changed**. Hypothesis stays the M117 binary-trajectory effect (M120's verified binary had never-committed probes). Diagnostics kept: `PI3_DATA` (test an alternate .data), `PI3_CONSOLE_DUMP`, `PI3_UARTTRACE`, `Bus::uart_rx_state_pub`.
+
+**Housekeeping:** scratch moved from `/tmp/opencode` (wiped repeatedly by app crashes) to repo-local `.scratch/` (gitignored); `test/cpu-cases.mjs` now assembles there and quotes paths (the repo path contains spaces). `HANDOVER_M121.md` stays uncommitted by rule.
+
 ## Key risks (M49: unicorn retired — the first two risks below are closed)
 
 - ~~Core patch (Phase 1) is the big unknown~~ CLOSED by the M49 removal:

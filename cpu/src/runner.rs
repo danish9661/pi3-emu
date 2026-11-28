@@ -77,6 +77,28 @@ pub struct Runner {
     pub jit_boundary: bool,
     #[cfg(not(target_arch = "wasm32"))]
     jit_hits: [u8; 4096],
+    /// wasm-emitting JIT (experimental). Off by default; every block
+    /// falls back to the interpreter on any unsupported insn/fault.
+    #[cfg(target_arch = "wasm32")]
+    wasm_jit: Option<crate::jit_wasm::JitWasm>,
+    #[cfg(target_arch = "wasm32")]
+    wasm_jit_on: bool,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Runner {
+    pub fn set_wasm_jit(&mut self, on: bool) {
+        self.wasm_jit_on = on;
+        if on && self.wasm_jit.is_none() {
+            self.wasm_jit = Some(crate::jit_wasm::JitWasm::new());
+        }
+    }
+    pub fn wasm_jit_reset(&mut self) {
+        if let Some(j) = self.wasm_jit.as_mut() { j.reset(); }
+    }
+    pub fn wasm_jit_stats(&self) -> Vec<u32> {
+        self.wasm_jit.as_ref().map(|j| j.stats()).unwrap_or_default()
+    }
 }
 
 impl Runner {
@@ -114,6 +136,10 @@ impl Runner {
             jit_boundary: false,
             #[cfg(not(target_arch = "wasm32"))]
             jit_hits: [0; 4096],
+            #[cfg(target_arch = "wasm32")]
+            wasm_jit: None,
+            #[cfg(target_arch = "wasm32")]
+            wasm_jit_on: false,
         }
     }
 
@@ -188,6 +214,27 @@ impl Runner {
                             self.jit_boundary = false;
                         } else {
                             continue;
+                        }
+                    }
+                }
+                // wasm JIT: same hot backward-branch predicate, but the
+                // generated block calls pi3_step_one for anything it
+                // cannot execute. `try_run` returns None on any bail so
+                // the interpreter stays authoritative (and off by default).
+                #[cfg(target_arch = "wasm32")]
+                if self.wasm_jit_on && cpu.pc.wrapping_sub(prev) != 4 {
+                    let target = cpu.pc;
+                    if target <= prev && self.wasm_jit.is_some() {
+                        let left = m - done;
+                        if let Some(n) = self.wasm_jit.as_mut().unwrap()
+                            .try_run(bus, cpu, target, left)
+                        {
+                            if n > 0 && n <= left {
+                                done += n;
+                                self.steps += n;
+                                prev = cpu.pc;
+                                continue;
+                            }
                         }
                     }
                 }
@@ -387,14 +434,24 @@ impl Runner {
             self.jit_boundary = true;
             return;
         }
+        // A cached (or previously failed) block never needs its words:
+        // Jit::compile() checks cache/failed before looking at `words`.
+        // The old code paid 16 Bus::read callbacks on EVERY hot entry,
+        // which for a ~7-instruction block cost more than interpreting it.
+        let known = self
+            .jit
+            .as_ref()
+            .map_or(false, |j| j.cache.contains_key(&target) || j.failed.contains(&target));
         let mut words = [0u32; 16];
         let mut n = 0usize;
-        for i in 0..16u64 {
-            match bus.read(target + i * 4, 4) {
-                Ok(v) => words[i as usize] = v as u32,
-                Err(_) => break,
+        if !known {
+            for i in 0..16u64 {
+                match bus.read(target + i * 4, 4) {
+                    Ok(v) => words[i as usize] = v as u32,
+                    Err(_) => break,
+                }
+                n += 1;
             }
-            n += 1;
         }
         if self.jit.is_none() {
             self.jit = Some(crate::jit::Jit::new());

@@ -280,12 +280,15 @@ for (const [g, list] of Object.entries(GROUPS)) {
     names.push([g, i, s]);
   });
 }
-// The scratch dir is wiped periodically on this box — create it (and
-// the archive oracle's, which shares it) instead of failing with ENOENT.
-mkdirSync('/tmp/opencode', { recursive: true });
-writeFileSync('/tmp/opencode/cases.s', asm);
-execSync(`${TC}/aarch64-none-elf-as /tmp/opencode/cases.s -o /tmp/opencode/cases.o`);
-const dis = execSync(`${TC}/aarch64-none-elf-objdump -d /tmp/opencode/cases.o`).toString();
+// Scratch lives INSIDE the repo now: /tmp is wiped on app crashes/restarts.
+const SCRATCH = join(ROOT, '.scratch');
+mkdirSync(SCRATCH, { recursive: true });
+const ASM_S = join(SCRATCH, 'cases.s');
+const ASM_O = join(SCRATCH, 'cases.o');
+writeFileSync(ASM_S, asm);
+// Quote paths: the repo lives under "ri pi emu" (spaces) on this box.
+execSync(`${TC}/aarch64-none-elf-as ${JSON.stringify(ASM_S)} -o ${JSON.stringify(ASM_O)}`);
+const dis = execSync(`${TC}/aarch64-none-elf-objdump -d ${JSON.stringify(ASM_O)}`).toString();
 // Key words by LABEL (never by position — address sorting once bit us).
 const words = {};
 let cur = null;

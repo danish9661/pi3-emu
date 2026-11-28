@@ -1,6 +1,9 @@
 node_modules/
 target/
 dist/
+# durable scratch (logs, A/B binaries, assembled snippets): kept INSIDE
+# the repo because /tmp gets wiped when the app crashes/restarts
+.scratch/
 # public/pi_cpu/ (pi-cpu wasm): rebuilt by build.sh via wasm-pack on every
 # build (wasm-pack writes its own .gitignore there); never commit blobs.
 # qemu-wasm Linux-boot artifacts.

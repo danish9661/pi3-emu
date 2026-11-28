@@ -7,7 +7,47 @@
 use wasm_bindgen::prelude::*;
 
 use crate::runner::{Runner, BTN_BIT};
-use crate::{load_elf, load_linux, Bus, Cpu};
+use crate::{load_elf, load_linux, Bus, Cpu, Fault};
+
+/// Current instance for the generated wasm blocks' fallback imports.
+/// wasm-bindgen builds are single-threaded here, so raw pointers are safe
+/// as long as they are refreshed at every `run()` entry (below).
+static mut CUR_CPU: *mut Cpu = core::ptr::null_mut();
+static mut CUR_BUS: *mut Bus = core::ptr::null_mut();
+
+/// Expose the module's linear memory to src/jit-glue.js so compiled
+/// blocks can be sliced out of it for `new WebAssembly.Module`.
+#[wasm_bindgen]
+pub fn wasm_memory() -> JsValue {
+    wasm_bindgen::memory()
+}
+
+/// Fallback for one guest instruction that the generated block cannot
+/// execute. `expect_pc` is the PC AFTER the step (our step pre-increments).
+/// 0 = continue in block, 1 = leave block, 2 = hard fault (runner re-runs
+/// it in the interpreter so first-fault semantics are unchanged).
+#[wasm_bindgen]
+pub fn pi3_step_one(_cpu_ptr: i32, _bus_ptr: i32, expect_pc: i64) -> i32 {
+    unsafe {
+        if CUR_CPU.is_null() || CUR_BUS.is_null() { return 1; }
+        let cpu = &mut *CUR_CPU;
+        let bus = &mut *CUR_BUS;
+        match cpu.step(bus) {
+            Ok(()) => if cpu.pc == expect_pc as u64 { 0 } else { 1 },
+            Err(Fault::DataAbort(_)) | Err(Fault::El0Trap(_)) => 1,
+            Err(_) => 2,
+        }
+    }
+}
+
+/// Inline uTLB refill for generated loads/stores (authoritative walker).
+#[wasm_bindgen]
+pub fn pi3_tlb_fill(_bus_ptr: i32, va: i64) -> i32 {
+    unsafe {
+        if CUR_BUS.is_null() { return 0; }
+        (&mut *CUR_BUS).jit_tlb_fill(va as u64)
+    }
+}
 
 #[wasm_bindgen]
 pub struct PiEmu {
@@ -90,8 +130,32 @@ impl PiEmu {
     /// Run up to `n` more instructions. Returns instructions executed
     /// (stops early on fault; see `fault()`).
     pub fn run(&mut self, n: u32) -> u32 {
+        // Refresh the raw pointers used by generated blocks' fallback
+        // imports before every run (the loader may have replaced Bus/Cpu).
+        unsafe {
+            CUR_CPU = &mut self.cpu as *mut Cpu;
+            CUR_BUS = &mut self.bus as *mut Bus;
+        }
         let target = self.runner.n.saturating_add(n as u64);
         self.runner.run_to(&mut self.cpu, &mut self.bus, target) as u32
+    }
+
+    /// wasm JIT (experimental, off by default). `?wasmjit=0` keeps the
+    /// interpreter path byte-identical to the native goldens.
+    pub fn jit_enable(&mut self, on: bool) {
+        self.runner.set_wasm_jit(on);
+    }
+
+    pub fn jit_reset(&mut self) {
+        self.runner.wasm_jit_reset();
+    }
+
+    /// [compiled modules, block calls, bails, insns executed by JIT]
+    pub fn jit_stats(&self) -> Vec<u32> {
+        let mut s = self.runner.wasm_jit_stats();
+        s.extend_from_slice(&[0, 0, 0, 0][s.len().min(4)..]);
+        s.truncate(4);
+        s
     }
 
     /// Drain console (PL011/mini-UART TX) bytes emitted since last call.

@@ -11,6 +11,8 @@
 pub mod runner;
 #[cfg(target_arch = "wasm32")]
 pub mod wasm;
+#[cfg(target_arch = "wasm32")]
+pub mod jit_wasm;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod jit;
 
@@ -50,6 +52,22 @@ fn vawatch_range() -> (u64, u64) {
     static R: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
     *R.get_or_init(|| {
         let v = std::env::var("PI3_VAWATCH").unwrap_or_default();
+        let mut it = v.split(',');
+        let b = u64::from_str_radix(it.next().unwrap_or("0").trim_start_matches("0x"), 16).unwrap_or(0);
+        let l = u64::from_str_radix(it.next().unwrap_or("0").trim_start_matches("0x"), 16).unwrap_or(0);
+        (b, l)
+    })
+}
+
+/// PI3_PAWATCH is parsed once, like PI3_VAWATCH above. The old code called
+/// std::env::var on EVERY RAM store while the watch was unarmed — the M118
+/// per-instruction getenv pathology, one level down. Env is fixed at process
+/// start, so caching is behavior-identical.
+#[inline(always)]
+fn pawatch_range() -> (u64, u64) {
+    static R: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
+    *R.get_or_init(|| {
+        let v = std::env::var("PI3_PAWATCH").unwrap_or_default();
         let mut it = v.split(',');
         let b = u64::from_str_radix(it.next().unwrap_or("0").trim_start_matches("0x"), 16).unwrap_or(0);
         let l = u64::from_str_radix(it.next().unwrap_or("0").trim_start_matches("0x"), 16).unwrap_or(0);
@@ -352,6 +370,17 @@ pub struct Bus {
     /// unpopulated slot never invents a fault.
     tlb_ap: [u8; 256],
     tlb_gen: u64,
+    /// wasm-JIT micro-TLB: gen at offset 0, then 128 entries of
+    /// [tag u64, delta i64] (tag = exact VPN+half, delta = PA-page -
+    /// VA-page). Generated wasm probes this inline and calls
+    /// pi3_tlb_fill on a miss; every guard failure falls back to the
+    /// interpreter. wasm-only so native binaries/goldens are untouched.
+    #[cfg(target_arch = "wasm32")]
+    jit_utlb_gen: u64,
+    #[cfg(target_arch = "wasm32")]
+    jit_utlb_tag: [u64; 128],
+    #[cfg(target_arch = "wasm32")]
+    jit_utlb_delta: [i64; 128],
     /// Current exception level of the executing context (0 = EL0, 1 =
     /// EL1), written by `Cpu::step` so `read`/`write` can apply the
     /// EL0-only part of the AP rules. Defaults to 1 (EL1) so bare-metal
@@ -813,6 +842,12 @@ impl Bus {
             tlb_pa: [0; 256],
             tlb_ap: [0b111; 256],
             tlb_gen: 0,
+            #[cfg(target_arch = "wasm32")]
+            jit_utlb_gen: 0,
+            #[cfg(target_arch = "wasm32")]
+            jit_utlb_tag: [0; 128],
+            #[cfg(target_arch = "wasm32")]
+            jit_utlb_delta: [0; 128],
             cpu_el: 1,
             cntpct: 0,
             cntp_cval: 0,
@@ -1293,6 +1328,33 @@ impl Bus {
     /// must compare a cached translation against a fresh walk.
     pub fn tlb_flush(&mut self) {
         self.tlb_gen = self.tlb_gen.wrapping_add(1);
+        #[cfg(target_arch = "wasm32")]
+        { self.jit_utlb_gen = self.tlb_gen; }
+    }
+
+    /// wasm-JIT host hooks (see cpu/src/jit_wasm.rs). All are wasm-only.
+    #[cfg(target_arch = "wasm32")]
+    pub fn jit_ram_ptr(&self) -> u32 { self.mem.as_ptr() as u32 }
+    #[cfg(target_arch = "wasm32")]
+    pub fn jit_utlb_ptr(&self) -> u32 { &self.jit_utlb_gen as *const u64 as u32 }
+    #[cfg(target_arch = "wasm32")]
+    pub fn jit_fast_ok(&self) -> bool {
+        !self.wwatch_on && !self.mmio_census && !self.tlb_audit
+    }
+    /// Called by the generated module's `pi3_tlb_fill` import: translate
+    /// `va` with the authoritative walker and publish a page-delta entry
+    /// for the inline probe. Returns 0 for any non-RAM / guarded access.
+    #[cfg(target_arch = "wasm32")]
+    pub fn jit_tlb_fill(&mut self, va: u64) -> i32 {
+        if !self.jit_fast_ok() { return 0; }
+        let hi = (va >> 55) & 1;
+        let Ok((pa, _ap)) = self.translate_ap(va) else { return 0 };
+        if !self.in_ram(pa & !0xfff, 1) { return 0; }
+        let s = ((va >> 12) & 127) as usize;
+        self.jit_utlb_gen = self.tlb_gen;
+        self.jit_utlb_tag[s] = (va >> 12) ^ (hi << 56);
+        self.jit_utlb_delta[s] = ((pa & !0xfff) as i64).wrapping_sub((va & !0xfff) as i64);
+        1
     }
 
     /// Fully-permissive AP encoding (AF=1, AP[1]=1, AP[2]=1, DBM=1) for
@@ -1785,6 +1847,11 @@ impl Bus {
     /// bit needs the RIS&IMSC product, which no single cell exposes).
     pub fn uart_pending2_pub(&self) -> u32 {
         self.uart_pending2()
+    }
+
+    /// PL011 console forensics (M121): RX interrupt mask + FIFO depth.
+    pub fn uart_rx_state_pub(&self) -> (u32, u32, usize) {
+        (self.uart0_imsc, self.uart_pending2(), self.uart0_rx.len())
     }
 
     fn uart_pending2(&self) -> u32 {
@@ -4959,12 +5026,8 @@ impl Bus {
                 // store overlapping the watched PA range BEFORE applying
                 // it (old bytes still in place). Caller appends the pc.
                 if !self.wwatch_on {
-                    if let Ok(v) = std::env::var("PI3_PAWATCH") {
-                        let mut it = v.split(',');
-                        let b = u64::from_str_radix(it.next().unwrap_or("0").trim_start_matches("0x"), 16).unwrap_or(0);
-                        let l = u64::from_str_radix(it.next().unwrap_or("0").trim_start_matches("0x"), 16).unwrap_or(0);
-                        if b != 0 { self.wwatch_pa = b; self.wwatch_len = l; self.wwatch_on = true; }
-                    }
+                    let (b, l) = pawatch_range();
+                    if b != 0 { self.wwatch_pa = b; self.wwatch_len = l; self.wwatch_on = true; }
                 }
                 if self.wwatch_on
                     && addr < self.wwatch_pa + self.wwatch_len
@@ -5018,12 +5081,8 @@ impl Bus {
                 // M63 write-watch (MMU-on path): same as above, on the
                 // translated PA.
                 if !self.wwatch_on {
-                    if let Ok(v) = std::env::var("PI3_PAWATCH") {
-                        let mut it = v.split(',');
-                        let b = u64::from_str_radix(it.next().unwrap_or("0").trim_start_matches("0x"), 16).unwrap_or(0);
-                        let l = u64::from_str_radix(it.next().unwrap_or("0").trim_start_matches("0x"), 16).unwrap_or(0);
-                        if b != 0 { self.wwatch_pa = b; self.wwatch_len = l; self.wwatch_on = true; }
-                    }
+                    let (b, l) = pawatch_range();
+                    if b != 0 { self.wwatch_pa = b; self.wwatch_len = l; self.wwatch_on = true; }
                 }
                 if self.wwatch_on
                     && addr < self.wwatch_pa + self.wwatch_len
