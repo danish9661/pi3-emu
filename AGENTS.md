@@ -3140,6 +3140,12 @@ rows come from `aarch64-none-elf-as`, never hand-hex.
   (/tmp/opencode/picpu-e2e.mjs boots, picpu-interactive.mjs REPL/button).
 - Commit style: one long descriptive message per milestone, push to
   master.
+- CI deploy failures: run #100 (M128) built and uploaded the 76.4 MB
+  `github-pages` artifact successfully, then `actions/deploy-pages@v4`
+  failed with "No artifacts named github-pages were found" /
+  "Fetching artifact metadata failed" while GitHub Status was green —
+  a transient artifact-metadata race. Re-run by pushing a commit or
+  dispatching the workflow; do not change build code for it.
 - CI (`.github/workflows/pages.yml`, deploys Pages on push to master):
   node 22 (matches local + puppeteer engines), `npm ci`, wasm-pack via
   the official installer (build.sh hard-requires it for public/pi_cpu),
