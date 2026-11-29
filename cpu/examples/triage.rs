@@ -55,6 +55,18 @@ fn scan_milestones(console: &[u8], from: usize, first_n: &mut [u64; 6], n: u64) 
     }
 }
 
+// PIOSTAT (host-only): instruction stamp of the mmcblk0-init / ext4-mount
+// console window, so the PIO first/last-n can be priced against it.
+const TRACE_MARKS: [&[u8]; 3] = [b"mmc0:", b"EXT4-fs", b"mmcblk0"];
+fn scan_trace_marks(console: &[u8], from: usize, first_n: &mut [u64; 3], n: u64) {
+    let start = from.saturating_sub(64);
+    for (i, m) in TRACE_MARKS.iter().enumerate() {
+        if first_n[i] == 0 && console[start..].windows(m.len()).any(|w| w == *m) {
+            first_n[i] = n;
+        }
+    }
+}
+
 /// M137: map an executed PC to its kernel-image offset / guest PA.
 /// The pi-cpu Linux image is linked at 0xffffffc008000000 and loaded at PA
 /// 0x200000; userspace (low-half) PCs have no image offset.
@@ -150,6 +162,9 @@ fn main() {
     let cmd_len = cmd_bytes.len();
     let mut cmd_i = 0usize;
     let mut first_n = [0u64; 6];
+    // PIOSTAT: opt-in host-only census of sdhost PIO vs DMA data words.
+    let piostat = std::env::var("PI3_PIOSTAT").is_ok();
+    let mut first_tn = [0u64; 3];
     if every == 0 {
         // With a key schedule the loop must stay chunked so the byte is
         // pushed while init is actually waiting at the console.
@@ -180,6 +195,7 @@ fn main() {
                 let clen = bus.console.len();
                 runner.run_to(&mut cpu, &mut bus, (runner.n + 4096).min(budget));
                 scan_milestones(&bus.console, clen, &mut first_n, runner.n);
+                if piostat { scan_trace_marks(&bus.console, clen, &mut first_tn, runner.n); }
                 if scanpa != 0 {
                     let cur = bus.mem_u64_dbg_pub(scanpa);
                     if cur != scan_last {
@@ -196,6 +212,7 @@ fn main() {
                 let clen = bus.console.len();
                 runner.run_to(&mut cpu, &mut bus, (runner.n + 4096).min(budget));
                 scan_milestones(&bus.console, clen, &mut first_n, runner.n);
+                if piostat { scan_trace_marks(&bus.console, clen, &mut first_tn, runner.n); }
                 if cmd_i < cmd_len && runner.n >= cmd_at {
                     for _ in 0..8 {
                         if cmd_i >= cmd_len { break; }
@@ -271,6 +288,17 @@ fn main() {
     // `prompt n=...` is the primary "instructions to shell" metric.
     for (name, n) in MILESTONES.iter().zip(first_n.iter()) {
         println!("first\t{} n={}", String::from_utf8_lossy(name), n);
+    }
+    if piostat {
+        for (name, n) in TRACE_MARKS.iter().zip(first_tn.iter()) {
+            println!("tracemark\t{} n={}", String::from_utf8_lossy(name), n);
+        }
+        println!("piostat\tpio_read_words={} pio_write_words={} pio_read=[{}..{}] pio_write=[{}..{}] dma_read_words={} dma_write_words={} chains={} sd_hits={}",
+            bus.pio_read_words, bus.pio_write_words,
+            bus.pio_read_first_n, bus.pio_read_last_n,
+            bus.pio_write_first_n, bus.pio_write_last_n,
+            bus.dma_sd_read_words, bus.dma_sd_write_words,
+            bus.dma_chains_run, bus.dma_sdhost_hits);
     }
     // Milestone markers, so `test/linux-triage.mjs` doubles as the
     // "how far does the boot get" check instead of needing a

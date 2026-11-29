@@ -3217,6 +3217,7 @@ The dominant post-boot shell fallback words are PAC/AUT hints (~40% of fallbacks
 - `test/wasm-flags-bench.mjs` adds a frozen-HEAD, best-of-5/7 interleaved A/B for compiler flags. Results: simd128/bulk-memory subset ~1.03x median (no win); exact flag list with `-reference-types` cannot link wasm-bindgen; `opt-level=z` 0.82x; `panic=abort` byte-identical wasm; native `target-cpu=native` 0.97x. No build file changed.
 - Deep research (sbc-emu/v64/kwemu/hyper9): the untried technique with the strongest measured analogue is **full 4 KiB page-wasm compilation + ~2000-instruction page hotness + large table** (v64: 26.2 -> 122.8 MIPS, 238 s -> 35 s Alpine boot). It differs from our 24-BB/256-insn region JIT. Next experiment if more host MIPS is wanted: page tier behind an opt-in, boot JIT stays off, 11/11 differential + >=4 alternating pairs on the post-boot shell, >=10% median or revert.
 - Battery: smoke 25/25, fuzzer 1218/1218 both, simd 309/309, mmu-tlb 18/18, pw-pi-linux 8/8, snapshot E2E ok.
+- **Correction (M138):** the "20M pin unchanged" claim above came from a STALE debug binary (`test/linux-triage.mjs` runs `target/debug/examples/triage`, which had not been rebuilt after the bootargs edit). With a freshly built example the true post-M137 pin is `pc=0xffffffc0082de720 x0=0xffffffc0095bedc0 fault=null` at both slice sizes; the test is re-pinned. Rebuild examples before any pin verdict (M117 stale-binary trap again).
 
 ## Key risks (M49: unicorn retired — the first two risks below are closed)
 

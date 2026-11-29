@@ -36,7 +36,7 @@ fn flags() -> u64 {
             "PI3_KTAIL", "PI3_MMIOTRACE", "PI3_PERMTRACE", "PI3_SVCTRACE",
             "PI3_THERMTRACE", "PI3_TIMERTRACE", "PI3_TLBAUDIT", "PI3_PTW",
             "PI3_POISON", "PI3_JITTRACE", "SDTRACE", "USBTRACE", "WWATCH", "PI3_VAWATCH", "PI3_DMAWATCH",
-            "PI3_IPITRACE", "PI3_PCHIST",
+            "PI3_IPITRACE", "PI3_PCHIST", "PI3_PIOSTAT",
         ];
         let mut mask = 0u64;
         for (i, k) in names.iter().enumerate() {
@@ -84,7 +84,7 @@ fn flag(name: &str) -> bool {
         "PI3_KTAIL", "PI3_MMIOTRACE", "PI3_PERMTRACE", "PI3_SVCTRACE",
         "PI3_THERMTRACE", "PI3_TIMERTRACE", "PI3_TLBAUDIT", "PI3_PTW",
         "PI3_POISON", "PI3_JITTRACE", "SDTRACE", "USBTRACE", "WWATCH",
-        "PI3_VAWATCH", "PI3_DMAWATCH", "PI3_IPITRACE", "PI3_PCHIST",
+        "PI3_VAWATCH", "PI3_DMAWATCH", "PI3_IPITRACE", "PI3_PCHIST", "PI3_PIOSTAT",
     ];
     // Constant-folded when `name` is a literal: the compiler reduces the
     // index loop at compile time, so the runtime cost is one atomic load.
@@ -924,6 +924,19 @@ pub struct Bus {
     /// driver's chain ever reached the engine.
     pub dma_chains_run: u64,
     pub dma_sdhost_hits: u64,
+    /// PIO-vs-DMA census (PI3_PIOSTAT-gated, zero-cost off). Counts
+    /// single-word data-port accesses (SDDATA @ SDHOST_BASE+0x40) driven
+    /// by the guest's own ldr/str loop, versus words moved by the DMA CB
+    /// bridge, with the first/last guest-insn stamp for each. Lets triage
+    /// prove whether any read path still uses PIO and price it in insns.
+    pub pio_read_words: u64,
+    pub pio_write_words: u64,
+    pub pio_read_first_n: u64,
+    pub pio_read_last_n: u64,
+    pub pio_write_first_n: u64,
+    pub pio_write_last_n: u64,
+    pub dma_sd_read_words: u64,
+    pub dma_sd_write_words: u64,
     /// M76i last DMA dst first-word sample (DMATRACE triage: proves
     /// the copy landed real bytes, not zeros).
     pub dma_last_dst_sample: u32,
@@ -1268,6 +1281,14 @@ impl Bus {
             dma_last_cs_ch: [0; 16],
             dma_chains_run: 0,
             dma_sdhost_hits: 0,
+            pio_read_words: 0,
+            pio_write_words: 0,
+            pio_read_first_n: 0,
+            pio_read_last_n: 0,
+            pio_write_first_n: 0,
+            pio_write_last_n: 0,
+            dma_sd_read_words: 0,
+            dma_sd_write_words: 0,
             dma_last_dst_sample: 0,
             dma_last_dst_magic: 0,
             dma_trace: false,
@@ -4553,6 +4574,11 @@ impl Bus {
                 self.sdh_read_sec += (read_bytes / 512) as usize;
                 self.sdh_read_off %= 512;
             }
+            // PIOSTAT: descriptor-driven (DMA) read words, for the
+            // guest-PIO vs DMA census.
+            if flag("PI3_PIOSTAT") {
+                self.dma_sd_read_words += read_bytes / 4;
+            }
             if self.dma_trace && flag("DMATRACE") {
                 eprintln!("DMACUR post dst=0x{:x} read_bytes={} rsec=0x{:x} roff={} datacnt={} fifo={}",
                     dst, read_bytes, self.sdh_read_sec, self.sdh_read_off,
@@ -4579,7 +4605,9 @@ impl Bus {
             let mut shadow_off: u32 = 0;
             let shadow_take = self.sdh_write_active && self.sdh_datacnt > 0;
             let mut s = src;
+            let mut dma_written_words: u64 = 0;
             while rem >= 4 {
+                dma_written_words += 1;
                 let a = s as usize;
                 let w = u32::from_le_bytes([self.mem[a], self.mem[a + 1], self.mem[a + 2], self.mem[a + 3]]);
                 if self.sdh_write_active && self.sdh_datacnt > 0 {
@@ -4632,6 +4660,10 @@ impl Bus {
             if shadow_take {
                 self.sdh_shadow_sec = shadow_sec;
                 self.sdh_shadow_len = shadow_off;
+            }
+            // PIOSTAT: descriptor-driven (DMA) write words.
+            if flag("PI3_PIOSTAT") {
+                self.dma_sd_write_words += dma_written_words;
             }
         } else {
             // Neither side is RAM-reachable: fall back to plain copy
@@ -5600,6 +5632,14 @@ impl Bus {
                 0x38 => self.sdh_cfg as u64,
                 0x3c => self.sdh_hbct as u64,
                 0x40 => {
+                    // PIOSTAT: a guest-driven single-word SDDATA read.
+                    if flag("PI3_PIOSTAT") {
+                        if self.pio_read_words == 0 { self.pio_read_first_n = self.sdh_chunk_n; }
+                        self.pio_read_words += 1;
+                        self.pio_read_last_n = self.sdh_chunk_n;
+                        eprintln!("PIO_RD n={} pc=0x{:x} fifo={} datacnt={}",
+                            self.sdh_chunk_n, self.cpu_pc, self.sdh_fifo_len, self.sdh_datacnt);
+                    }
                     // M76q valued FIFO reads (SDTRACE-gated): proves
                     // WHAT the driver consumed (stale vs fresh).
                     let w = self.sdh_fifo_pop();
@@ -6163,6 +6203,12 @@ impl Bus {
                 }
                 0x3c => self.sdh_hbct = v,
                 0x40 => {
+                    // PIOSTAT: a guest-driven single-word SDDATA write.
+                    if flag("PI3_PIOSTAT") {
+                        if self.pio_write_words == 0 { self.pio_write_first_n = self.sdh_chunk_n; }
+                        self.pio_write_words += 1;
+                        self.pio_write_last_n = self.sdh_chunk_n;
+                    }
                     // M80 SDDATA WRITE TRACE (SDTRACE-gated): proves
                     // whether the DMA/PIO write path moved any bytes
                     // (the sector-0 CMD25 at 6.788B assembled woff=4096

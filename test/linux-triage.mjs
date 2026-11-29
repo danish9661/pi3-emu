@@ -51,7 +51,9 @@ console.log(out.trimEnd());
 // dominating guest virtual time; blacklisting those real C symbols cut the
 // instruction count to `~ #` from 2437857280 to 1386958848 (-43%). Guest-
 // visible bootargs move the 20M pin (M117); both slice sizes agree.
-const PIN = 'pc=0xffffffc0082de4a8 x0=0xffffffc0095bcf48 fault=null';
+// Re-measured with a FRESH debug example after M137: the earlier pin was
+// taken from a stale binary. Both slice sizes agree on this value.
+const PIN = 'pc=0xffffffc0082de720 x0=0xffffffc0095bedc0 fault=null';
 if (budget === '20000000' && (slice === '4096' || slice === undefined)) {
   const line = out.split('\n').find((l) => l.startsWith('triage\tn=')) || '';
   if (line.includes('fault=null') && !line.includes(PIN)) {
