@@ -3128,6 +3128,70 @@ least-4-pair alternating A/B that actually moves the median.
 - **Browser E2E 13/13**: `~ #` at 7.70 B global insns / 315 s wall, all four started with MPIDR 0..3, fault null, four core rows, `echo SMP_OK` round-trips, zero page errors. Default `pw-pi-linux` 8/8, `pw-verify` 29/29, single-core snapshot restore 3.33 s (<5 s) — no regressions.
 - `snapshot.rs` VERSION 3: v2 byte layout preserved for the first four sections; new `S_CORES` holds all four CPUs/Runners plus banked per-PE Bus state (MMU/TLB/timer/local-IC/IPIs/exclusive/uTLB), RAM sparse once; fingerprint mixes ncores/version so cross-type restores reject. `PiEmu4::{save,restore}_snapshot` + `snapshot_info/fingerprint`; `test/snapshot-roundtrip.mjs` v3 + 4-core Node differential; new native `cpu/examples/snap4.rs` round-trip (27.8 MB blob, restored digest and resumed trajectory byte-identical). `SNAP4 PASS`, smoke 25/25, fuzzer 1218/1218 both, simd 309/309, mmu-tlb 18/18, both 20M pins unchanged.
 
+### M134 — instructions-to-shell cut 43% by a measured initcall blacklist (DONE, uncommitted)
+
+User task: reduce guest instructions to `~ #` by execution, editing only
+`cpu/src/lib.rs`, `cpu/examples/triage.rs`, `test/linux-triage.mjs`,
+`AGENTS.md`, `README.md`.
+
+- **Measurement infra (off by default):** `patch_dtb_chosen` now reads
+  `PI3_INITCALL_DEBUG=1` (appends `initcall_debug` to bootargs) and
+  `PI3_EXTRA_BOOTARGS` (raw append), each read ONCE outside the hot path.
+  `triage.rs` gained a host-only milestone scanner that records the
+  instruction count where `VFS: Mounted root`, `Run /bin/sh as init
+  process`, `~ #`, `Kernel panic`, `Segmentation fault` first appear
+  (`first\t<name> n=<n>`) by scanning only newly appended console bytes.
+  Neither changes the guest trajectory when the env vars are unset.
+- **Baseline (release triage, `32753 22505969 8000000000 4096`):**
+  `first ~ # n=2437857280` (2.44 B), console 18 987 B, zero panic/segfault.
+- **Cost table:** `PI3_INITCALL_DEBUG=1 PI3_CONSOLE_DUMP=1` release run,
+  703 `initcall <sym> returned N after <usecs> usecs` lines parsed. Top 15
+  (guest virtual usecs; ~19.2 instructions/us at LINUX_IPS=26214400):
+  `init_kprobe_trace` 40 588 437 (~780 M insns), `dwc_otg_driver_init`
+  36 631 093 (~703 M), `deferred_probe_initcall` 2 969 374 (KEEP — core),
+  `param_sysfs_init` 1 068 000 (KEEP), `of_platform_default_populate_init`
+  548 000 (KEEP), `brd_init` 300 312, `loop_init` 261 250, `chr_dev_init`
+  255 156 (KEEP), `slab_sysfs_init` 250 156 (KEEP), `crypto_algapi_init`
+  228 125 (KEEP), `vchiq_driver_init` 144 062, `rpi_exp_gpio_driver_init`
+  137 968, `irq_sysfs_init` 120 000 (KEEP), `regulator_fixed_voltage_init`
+  112 000 (KEEP — SD power), `bcm2835_dma_init` 108 000 (KEEP — SD DMA).
+  After skipping the top two, `init_blk_tracer` surfaced at 40 196 093 us.
+- **Blacklist added (real C symbols only):** `init_kprobe_trace`,
+  `init_blk_tracer`, `brd_init`, `loop_init`, `vchiq_driver_init`,
+  `dwc_otg_driver_init`. None is in the mmc/sdhost/DMA/mailbox/IC/PL011/
+  ext4/VFS path; `bcm2835_pm_driver_init` and the M125 real symbols kept.
+- **Measured result (same release run):** `first ~ # n=1386958848`
+  (**−43.1%, ~1.05 B fewer guest instructions**; ≈70 s → ≈40 s at 35 MIPS
+  in-browser). `VFS: Mounted root` 1, `Run /bin/sh as init process` 1,
+  `~ #` 1, `Kernel panic`/`Segmentation fault`/`err -110`/`malloc` 0.
+  Milestone ladder while adding symbols: 2 437 857 280 → 1 479 323 648
+  (two big) → 1 407 922 176 (`init_blk_tracer`) → 1 386 958 848
+  (brd/loop/vchiq).
+- **Honest negative verdicts (measured, reverted):** blacklisting
+  `sdhci_iproc_driver_init` (−1.5 M insns) and `bcm2835_mmc_driver_init`
+  (−2.9 M) is <0.5% and does NOT remove the ~35 s post-card wait — the
+  `initcall` that owns that window changes (`init_kprobe_trace` →
+  `init_blk_tracer` → `trace_eval_sync`) but total guest time at the
+  prompt stays ~50 s. The wait is between `mmcblk0: ... 4.00 MiB` and
+  `EXT4-fs (mmcblk0): mounted` — a device/mount path, not an initcall;
+  do NOT keep chasing it by blacklisting initcalls (M74b's lesson again).
+- **Pins / gates:** 20M pin re-pinned (guest-visible bootargs, M117) to
+  `pc=0xffffffc0082de4a8 x0=0xffffffc0095bcf48 fault=null`, identical at
+  slices 4096 and 65536. `test/linux-triage.mjs` now: (a) accepts
+  `PI3_TRIAGE_BIN` so the long gate can use the release binary; (b) on a
+  `budget >= 1B` run asserts prompt > 0 and <= 1.6 B plus all four markers
+  and zero panic/segfault/`err -110`; (c) carries the new 20M pin note.
+- **Verification:** release triage gate 7/7; smoke 25/25, fuzzer 1218/1218
+  (interp + `--jit`), simd-diff 309/309, mmu-tlb 18/18; `wasm-pack build
+  cpu --target web --out-dir ../public/pi_cpu` + `tools/widen-table.mjs`
+  clean. Browser E2E not re-run here (native + wasm build verified); the
+  blacklist is in shared `patch_dtb_chosen`, so pi-linux gets the same win.
+- **Method (load-bearing):** initcall `usecs` are virtual-time based, so
+  they convert straight to instruction counts — but a huge `usecs` value on
+  a no-op initcall (e.g. `trace_eval_sync`) means unrelated work in that
+  window, not the initcall itself. Always check the console lines inside
+  the window before blacklisting.
+
 ## Key risks (M49: unicorn retired — the first two risks below are closed)
 
 - ~~Core patch (Phase 1) is the big unknown~~ CLOSED by the M49 removal:

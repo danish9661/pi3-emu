@@ -12734,7 +12734,7 @@ fn patch_dtb_chosen(bus: &mut Bus, initrd_len: u64) {
     // for lack of SDHCI/DMA block). So root STAYS mmcblk0 (oracle
     // cmdline) and the real work is the SDHCI/DMA block path toward
     // a genuine root mount — NOT ramdisk shortcuts.
-    const BOOTARGS: &[u8] = b"earlycon=pl011,0x3f201000 console=ttyAMA0,115200 lpj=7000000 nokaslr mitigations=off nowatchdog nosoftlockup audit=0 cgroup_disable=memory ipv6.disable=1 cryptomgr.notests loglevel=8 maxcpus=1 root=/dev/mmcblk0 rootfstype=ext4 rootwait init=/bin/sh initcall_blacklist=bcm2835_thermal_driver_init,bcm2835_rng_driver_init,raspberrypi_cpufreq_driver_init,bcm2835_wdt_driver_init,leds_gpio_driver_init,bcm2835_pm_driver_init,bcm2835_cpufreq_init,bcm2835_wdt_init,leds-gpio,thermal,bcm2835_thermal,gpio-fan,pwm-fan,dwc2,xhci-hcd,smsc95xx,usb_ernet,rndis_host,cdc_ether,usb-storage,sdhci-iproc,i2c-bcm2835,spi-bcm2835,bcm2835-rng,brcmstb_thermal,snd_bcm2835,vchiq,snd_pcm,snd_timer,snd,soundcore,joydev,rfkill,bcm2835_v4l2,cfg80211,rfkill_gpio\0";
+    const BOOTARGS: &[u8] = b"earlycon=pl011,0x3f201000 console=ttyAMA0,115200 lpj=7000000 nokaslr mitigations=off nowatchdog nosoftlockup audit=0 cgroup_disable=memory ipv6.disable=1 cryptomgr.notests loglevel=8 maxcpus=1 root=/dev/mmcblk0 rootfstype=ext4 rootwait init=/bin/sh initcall_blacklist=init_kprobe_trace,init_blk_tracer,brd_init,loop_init,vchiq_driver_init,dwc_otg_driver_init,bcm2835_thermal_driver_init,bcm2835_rng_driver_init,raspberrypi_cpufreq_driver_init,bcm2835_wdt_driver_init,leds_gpio_driver_init,bcm2835_pm_driver_init,bcm2835_cpufreq_init,bcm2835_wdt_init,leds-gpio,thermal,bcm2835_thermal,gpio-fan,pwm-fan,dwc2,xhci-hcd,smsc95xx,usb_ernet,rndis_host,cdc_ether,usb-storage,sdhci-iproc,i2c-bcm2835,spi-bcm2835,bcm2835-rng,brcmstb_thermal,snd_bcm2835,vchiq,snd_pcm,snd_timer,snd,soundcore,joydev,rfkill,bcm2835_v4l2,cfg80211,rfkill_gpio\0";
     // Browser-only quiet boot: suppress the ~2 MB of KERN_INFO printk
     // traffic that the page appends to #term every frame. Native triage
     // keeps loglevel=8 so its markers/diagnostics are unchanged.
@@ -12743,6 +12743,25 @@ fn patch_dtb_chosen(bus: &mut Bus, initrd_len: u64) {
     // to the same scratch Vec; with neither flag set the bytes are
     // byte-identical to BOOTARGS (the single-core 20M pin depends on it).
     let mut args_vec = BOOTARGS.to_vec();
+    // M134 diagnostic-only bootargs override (read ONCE here, outside the
+    // hot path). Off by default => the shipped trajectory is unchanged.
+    // `PI3_INITCALL_DEBUG=1` appends `initcall_debug` so the guest times
+    // each initcall (`initcall <sym> returned N after <usecs> usecs`) — the
+    // empirical basis for blacklist decisions. `PI3_EXTRA_BOOTARGS` appends
+    // arbitrary raw text for other guest-visible experiments.
+    let mut extra_args = String::new();
+    if std::env::var("PI3_INITCALL_DEBUG").is_ok() {
+        extra_args.push_str(" initcall_debug");
+    }
+    if let Ok(extra) = std::env::var("PI3_EXTRA_BOOTARGS") {
+        extra_args.push(' ');
+        extra_args.push_str(&extra);
+    }
+    if !extra_args.is_empty() {
+        extra_args.push('\0');
+        args_vec.pop(); // drop BOOTARGS' terminating NUL
+        args_vec.extend_from_slice(extra_args.as_bytes());
+    }
     if bus.linux_smp_bootargs {
         if let Some(p) = args_vec.windows(9).position(|w| w == b"maxcpus=1") {
             args_vec.drain(p..p + 9);

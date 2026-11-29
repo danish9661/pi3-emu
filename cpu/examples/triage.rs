@@ -30,6 +30,27 @@ fn linux_ips() -> u64 {
     std::env::var("PI3_VTIPS").ok().and_then(|v| v.parse().ok()).unwrap_or(26214400)
 }
 
+// M134: instruction counts at which boot milestones FIRST appear in the
+// console. Host-side only (no guest instructions, no trajectory change).
+// Only the bytes appended since the previous chunk are scanned; the 64-byte
+// look-back catches a marker straddling a chunk boundary.
+const MILESTONES: [&[u8]; 6] = [
+    b"VFS: Mounted root",
+    b"Run /bin/sh as init process",
+    b"Please press Enter",
+    b"~ #",
+    b"Kernel panic",
+    b"Segmentation fault",
+];
+fn scan_milestones(console: &[u8], from: usize, first_n: &mut [u64; 6], n: u64) {
+    let start = from.saturating_sub(64);
+    for (i, m) in MILESTONES.iter().enumerate() {
+        if first_n[i] == 0 && console[start..].windows(m.len()).any(|w| w == *m) {
+            first_n[i] = n;
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let dtb_end: usize = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(32753);
@@ -71,6 +92,7 @@ fn main() {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
+    let mut first_n = [0u64; 6];
     if every == 0 {
         // With a key schedule the loop must stay chunked so the byte is
         // pushed while init is actually waiting at the console.
@@ -98,7 +120,9 @@ fn main() {
                 if runner.n >= keyat && runner.n % 20_000_000 < 4096 && (kidx as usize) < keys.len() {
                     bus.uart0_push(keys[kidx as usize]);
                 }
+                let clen = bus.console.len();
                 runner.run_to(&mut cpu, &mut bus, (runner.n + 4096).min(budget));
+                scan_milestones(&bus.console, clen, &mut first_n, runner.n);
                 if scanpa != 0 {
                     let cur = bus.mem_u64_dbg_pub(scanpa);
                     if cur != scan_last {
@@ -108,7 +132,14 @@ fn main() {
                 }
             }
         } else {
-            runner.run_to(&mut cpu, &mut bus, budget);
+            // Chunked at `runner.slice` (4096) so milestone instruction
+            // counts are available; `run_to` chunks internally anyway, so
+            // the guest trajectory is identical to the old single call.
+            while runner.n < budget && runner.fault_string().is_none() {
+                let clen = bus.console.len();
+                runner.run_to(&mut cpu, &mut bus, (runner.n + 4096).min(budget));
+                scan_milestones(&bus.console, clen, &mut first_n, runner.n);
+            }
         }
     } else {
         let mut done = 0u64;
@@ -172,6 +203,11 @@ fn main() {
         runner.n, cpu.pc, cpu.x[0],
         runner.fault_string().unwrap_or_else(|| "null".into()),
         esc(&bus.console));
+    // M134: first-appearance instruction counts (host-side scan above).
+    // `prompt n=...` is the primary "instructions to shell" metric.
+    for (name, n) in MILESTONES.iter().zip(first_n.iter()) {
+        println!("first\t{} n={}", String::from_utf8_lossy(name), n);
+    }
     // Milestone markers, so `test/linux-triage.mjs` doubles as the
     // "how far does the boot get" check instead of needing a
     // throwaway probe. Counts are over the whole console; the tail is

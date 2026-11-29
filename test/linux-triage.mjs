@@ -13,7 +13,9 @@ import { fileURLToPath } from 'node:url';
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(__dirname, '..');
 const DATA = join(ROOT, 'public', 'linux', 'qemu-system-aarch64.data');
-const TRIAGE = join(ROOT, 'target', 'debug', 'examples', 'triage');
+// PI3_TRIAGE_BIN lets the long full-boot gate use the release binary
+// (the debug default is 5-10x slower; see AGENTS.md "Long Linux runs").
+const TRIAGE = process.env.PI3_TRIAGE_BIN || join(ROOT, 'target', 'debug', 'examples', 'triage');
 
 if (!existsSync(DATA)) {
   console.log('SKIP: no .data (scripts/fetch-linux.sh first)');
@@ -44,10 +46,45 @@ console.log(out.trimEnd());
 // DT-style names were inert), which changes guest-visible bootargs and
 // therefore the early trajectory (M117). Both slice sizes agree.
 // Re-pinned M126: bootargs gained `init=/bin/sh` (guest-visible, M117).
-const PIN = 'pc=0xffffffc008b583b8 x0=0xffffff801f580000 fault=null';
+// Re-pinned M134: the initcall cost table (PI3_INITCALL_DEBUG=1) showed
+// init_kprobe_trace / dwc_otg_driver_init / init_blk_tracer + brd/loop/vchiq
+// dominating guest virtual time; blacklisting those real C symbols cut the
+// instruction count to `~ #` from 2437857280 to 1386958848 (-43%). Guest-
+// visible bootargs move the 20M pin (M117); both slice sizes agree.
+const PIN = 'pc=0xffffffc0082de4a8 x0=0xffffffc0095bcf48 fault=null';
 if (budget === '20000000' && (slice === '4096' || slice === undefined)) {
   const line = out.split('\n').find((l) => l.startsWith('triage\tn=')) || '';
   if (line.includes('fault=null') && !line.includes(PIN)) {
     console.log(`note: trajectory pin moved (expected only with a guest-visible change):\n  was ${PIN}\n  now ${line.split('console=')[0].trim()}`);
   }
+}
+
+// M134 prompt gate: on a full boot run (>= 1B insns), assert the shell is
+// reached and that instructions-to-prompt stays under the M134 bound. This
+// is the guard against a future blacklist/bootargs edit silently making the
+// boot longer again. The bound has ~15% headroom over the measured 1386958848.
+if (Number(budget) >= 1_000_000_000) {
+  const lines = out.split('\n');
+  const firstLine = (name) => lines.find((l) => l.startsWith(`first\t${name} `)) || '';
+  const firstN = (name) => Number(firstLine(name).split(' n=')[1]) || 0;
+  const count = (name) => {
+    const l = lines.find((x) => x.startsWith(`marker\t${name.padEnd(26)}`)) || '';
+    return Number(l.trim().split(/\s+/).pop()) || 0;
+  };
+  const prompt = firstN('~ #');
+  const checks = [
+    ['prompt reached', prompt > 0],
+    ['prompt <= 1600000000 insns', prompt > 0 && prompt <= 1_600_000_000],
+    ['VFS: Mounted root', count('VFS: Mounted root') >= 1],
+    ['Run /bin/sh as init process', firstN('Run /bin/sh as init process') > 0],
+    ['no Kernel panic', count('Kernel panic') === 0],
+    ['no Segmentation fault', count('Segmentation fault') === 0],
+    ['no err -110', count('err -110') === 0],
+  ];
+  let bad = 0;
+  for (const [name, ok] of checks) {
+    console.log(`${ok ? 'ok  ' : 'FAIL'} ${name}`);
+    if (!ok) bad++;
+  }
+  if (bad) process.exitCode = 1;
 }
