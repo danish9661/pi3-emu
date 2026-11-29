@@ -91,6 +91,7 @@ if (progSel && linuxConfigSel) {
   syncLinuxSels();
   progSel.addEventListener('change', syncLinuxSels);
 }
+if (progSel) progSel.addEventListener('change', () => syncOskForMode(progSel.value));
 const statsEl = document.getElementById('stats');
 // pi-linux boot progress panel (quiet kernel: #term stays short for minutes
 // while initcalls grind billions of instructions). Hidden for all other
@@ -110,6 +111,7 @@ const gpioPanel = document.getElementById('gpiopanel');
 const fbCanvas = document.getElementById('fbscreen');
 const cardbar = document.getElementById('cardbar');
 const snapbar = document.getElementById('snapbar');
+const coldBootBtn = document.getElementById('coldBoot');
 const fbCtx = fbCanvas.getContext('2d');
 const gpioLedsEl = document.getElementById('gpio-leds');
 const gpioBtnEl = document.getElementById('gpio-btn');
@@ -318,6 +320,21 @@ try { window.__pi3WorkerMode = WORKER_MODE; } catch (_) {}
 // CNTFRQ the kernel is told, i.e. one instruction ~= 50 ns. With
 // this the 7B-insn boot spans ~267 virtual seconds.
 const LINUX_IPS = 26214400;
+
+// Precomputed whole-VM snapshot (public/snapshots/). The blob is taken at
+// the real busybox `~ #` prompt and restored straight into a fresh PiEmu,
+// so pi-linux starts in seconds instead of ~22 s of cold boot. The core's
+// own fingerprint does NOT cover Rust/core code changes (M133), so the
+// manifest carries the git rev of the wasm build and Vite bakes the same
+// rev into this bundle (vite.config.js). Mismatch/absent => cold boot.
+const PI3_BUILD_REV = (typeof __PI3_BUILD_REV__ === 'undefined') ? 'dev' : __PI3_BUILD_REV__;
+const DEFAULT_SNAP_DIR = './snapshots/';
+let defaultSnapMemo = null; // one fetch per page session; failure is sticky
+// ?coldboot=1 (or the Cold boot button) forces a real from-scratch boot.
+const FORCE_COLD_BOOT = (() => {
+  try { return new URLSearchParams(location.search).get('coldboot') === '1'; } catch (_) { return false; }
+})();
+let forceColdBootOnce = false;
 
 function setStatus(text) {
   status.textContent = text;
@@ -768,10 +785,55 @@ async function bootProg(name, { slice = SLICE_INSNS } = {}) {
   return bytes;
 }
 
+// Fetch + validate the precomputed default VM snapshot. The manifest is the
+// rev/fingerprint gate: without a matching build rev we deliberately fall
+// back to the cold boot (never resume a VM built by different core code).
+// Cached for the page session — a 53 MB blob is fetched at most once.
+function loadDefaultSnapshot() {
+  if (defaultSnapMemo) return defaultSnapMemo;
+  defaultSnapMemo = (async () => {
+    try {
+      const mresp = await fetch(DEFAULT_SNAP_DIR + 'manifest.json');
+      if (!mresp.ok) return { ok: false, reason: 'manifest unavailable (HTTP ' + mresp.status + ')' };
+      const mf = await mresp.json();
+      if (!mf || typeof mf !== 'object') return { ok: false, reason: 'malformed manifest' };
+      if (String(mf.coreRev) !== String(PI3_BUILD_REV)) {
+        return { ok: false, reason: 'coreRev mismatch (asset ' + String(mf.coreRev) +
+          ', bundle ' + String(PI3_BUILD_REV) + ')' };
+      }
+      const name = String(mf.blob || '');
+      if (!/^[A-Za-z0-9._-]+\.bin$/.test(name)) return { ok: false, reason: 'bad blob name in manifest' };
+      const bresp = await fetch(DEFAULT_SNAP_DIR + name);
+      if (!bresp.ok) return { ok: false, reason: 'snapshot blob unavailable (HTTP ' + bresp.status + ')' };
+      const blob = new Uint8Array(await bresp.arrayBuffer());
+      if (blob.length < 48) return { ok: false, reason: 'truncated snapshot blob' };
+      const magic = String.fromCharCode(blob[0], blob[1], blob[2], blob[3],
+        blob[4], blob[5], blob[6], blob[7]);
+      const view = new DataView(blob.buffer, blob.byteOffset, blob.byteLength);
+      const version = view.getUint32(8, true);
+      const fp = view.getBigUint64(40, true).toString();
+      if (magic !== 'PI3SNAP1' || version !== 3) {
+        return { ok: false, reason: 'unsupported snapshot format (' + magic + ' v' + version + ')' };
+      }
+      if (fp !== String(mf.fingerprint)) {
+        return { ok: false, reason: 'blob fingerprint does not match manifest' };
+      }
+      return { ok: true, manifest: mf, blob, reason: '' };
+    } catch (e) {
+      return { ok: false, reason: String((e && e.message) || e).slice(0, 160) };
+    }
+  })();
+  return defaultSnapMemo;
+}
+
 // M58 pi-linux boot: slice qemu-system-aarch64.data (same table as
 // public/linux/load.js), hand the three blobs to the wasm core's
 // load_linux(), run an initial slice budget so #term shows progress
 // immediately (n/pc/fault), then irqRun() keeps it advancing.
+// With the precomputed default snapshot present, load_linux() still runs
+// (it is cheap: no guest instructions) ONLY to bind the snapshot
+// fingerprint; the billions-of-instructions cold boot is skipped and the
+// saved shell state is restored immediately.
 async function bootPiLinux() {
   await loadCore();
   const resp = await fetch('./linux/qemu-system-aarch64.data');
@@ -782,14 +844,46 @@ async function bootPiLinux() {
   const dtb = bytes.slice(0, DTB_END);
   const kernel = bytes.slice(DTB_END, KERN_END);
   const initrd = bytes.slice(KERN_END);
-  pi = new PiEmu();
-  // E2E/test handle (the core is module-scoped). Allows post-boot MIPS A/B
-  // measurement without changing the page's own one-shot enable logic.
-  try { window.__pi3Emu = pi; } catch (_) {}
-  pi.set_slice(SLICE_INSNS);
-  pi.set_vt_ips(LINUX_IPS);
-  pi.set_quiet(true); // loglevel=1 in the browser: no multi-MB printk DOM churn
-  const entry = pi.load_linux(kernel, dtb, initrd);
+  // Fresh session helper — also used if a restore attempt is rejected, so
+  // a fallback cold boot always starts from a pristine core.
+  const freshPi = () => {
+    pi = new PiEmu();
+    // E2E/test handle (the core is module-scoped). Allows post-boot MIPS A/B
+    // measurement without changing the page's own one-shot enable logic.
+    try { window.__pi3Emu = pi; } catch (_) {}
+    pi.set_slice(SLICE_INSNS);
+    pi.set_vt_ips(LINUX_IPS);
+    pi.set_quiet(true); // loglevel=1 in the browser: no multi-MB printk DOM churn
+    return pi;
+  };
+
+  let snapNote = '';
+  let restoredSnap = null;
+  let entry = 0;
+  const wantDefault = mode === PI_LINUX_MODE && !WORKER_MODE &&
+    !FORCE_COLD_BOOT && !forceColdBootOnce;
+  forceColdBootOnce = false; // one-shot button; Reboot uses the fast path again
+  if (wantDefault) {
+    const snap = await loadDefaultSnapshot();
+    if (snap.ok) {
+      freshPi();
+      // load_linux() only maps the blobs + binds the snapshot fingerprint:
+      // it executes ZERO guest instructions, so this is NOT a cold boot.
+      entry = pi.load_linux(kernel, dtb, initrd);
+      try {
+        pi.restore_snapshot(snap.blob);
+        restoredSnap = snap.manifest;
+      } catch (e) {
+        snapNote = 'default snapshot rejected: ' + String((e && e.message) || e).slice(0, 120);
+        // The half-restored session is replaced by the freshPi() below.
+      }
+    } else {
+      snapNote = 'default snapshot unavailable: ' + snap.reason;
+    }
+  }
+  if (!restoredSnap) freshPi();
+  if (!restoredSnap) entry = pi.load_linux(kernel, dtb, initrd);
+
   // NO JIT during cold boot — even with ?wasmjit=1. takeConsole() arms it
   // once `~ #` actually appears (see enablePostBootJit).
   lastWall = performance.now();
@@ -798,17 +892,29 @@ async function bootPiLinux() {
   faultStreak = 0;
   gpioBtn = 0;
   try { window.__lastFault = null; } catch (_) {}
-  // Initial budget (~2M insns, chunked like the triage runner) so the
-  // first paint already shows the kernel deep in early boot.
+
   let out = '';
-  for (let i = 0; i < 500; i++) {
-    out += runSlice(SLICE_INSNS);
-    const halted = faultHalted();
-    if (halted) break;
-    try {
-      const n = pi.insns();
-      if (Number.isFinite(n) && n >= 2000000) break;
-    } catch (_) { break; }
+  if (restoredSnap) {
+    // The snapshot was taken at the prompt; its console bytes were drained
+    // during generation, so the labelled note below is the honest proof.
+    const n = Number(pi.insns());
+    stats.insns = n;
+    piRate = { insns: n, ms: performance.now(), ips: 0 };
+    piShellReady = true;
+    try { window.__pi3ShellReady = true; } catch (_) {}
+    logPiShellReady(true);
+  } else {
+    // Initial budget (~2M insns, chunked like the triage runner) so the
+    // first paint already shows the kernel deep in early boot.
+    for (let i = 0; i < 500; i++) {
+      out += runSlice(SLICE_INSNS);
+      const halted = faultHalted();
+      if (halted) break;
+      try {
+        const n = pi.insns();
+        if (Number.isFinite(n) && n >= 2000000) break;
+      } catch (_) { break; }
+    }
   }
   try {
     const n = pi.insns();
@@ -816,15 +922,28 @@ async function bootPiLinux() {
     let f = null;
     try { f = pi.fault(); } catch (_) { f = null; }
     const fs = (f === null || f === undefined) ? 'null' : String(f);
-    out += `\n[pi-linux] kernel8.img @0x${entry.toString(16)} — n=${n} pc=0x${pc} fault=${fs} — executing on own core\n`;
+    out += `\n[pi-linux] kernel8.img @0x${entry.toString(16)} — n=${n} pc=0x${pc} fault=${fs} — ` +
+      (restoredSnap ? 'RESTORED VM (default snapshot)' : 'executing on own core') + '\n';
     try { window.__piLinux = { n, pc, fault: f === undefined ? null : f }; } catch (_) {}
+  } catch (_) {}
+  // Automation handles: make the boot path unambiguous for E2E/status.
+  try {
+    window.__pi3BootKind = restoredSnap ? 'default-snapshot' : 'cold';
+    window.__pi3DefaultSnapshot = {
+      used: !!restoredSnap,
+      rev: String(PI3_BUILD_REV),
+      fingerprint: restoredSnap ? String(restoredSnap.fingerprint) : null,
+      insnsAtPrompt: restoredSnap ? Number(restoredSnap.insnsAtPrompt) : 0,
+      note: snapNote,
+    };
   } catch (_) {}
   if (out) draw(out);
   updateStats();
-  // First labelled emulator checkpoint (after the boot-banner line above).
-  logPiBootLine('kernel entry', stats.emuMs > 0
+  // First labelled emulator checkpoint (cold boot only; a restored VM has
+  // already logged its shell-ready line above).
+  if (!restoredSnap) logPiBootLine('kernel entry', stats.emuMs > 0
     ? (stats.insns / stats.emuMs / 1000).toFixed(2) : '—', 0);
-  return undefined;
+  return { restored: !!restoredSnap, note: snapNote, manifest: restoredSnap };
 }
 
 // M131 four-core Linux on our own core. Deliberately does NOT touch
@@ -1624,6 +1743,8 @@ function syncOskForMode(sel) {
   document.querySelectorAll('.osk .linux-only').forEach((b) => {
     b.hidden = !linux || (b.classList.contains('smp-only') && sel !== PI_LINUX_SMP_MODE);
   });
+  // The precomputed default snapshot only applies to single-core pi-linux.
+  if (coldBootBtn) coldBootBtn.hidden = sel !== PI_LINUX_MODE;
   const meta = document.getElementById('snapMeta');
   if (meta && !linux) meta.textContent = 'run pi-linux or pi-linux-smp to save a VM snapshot';
 }
@@ -1925,11 +2046,12 @@ async function run() {
       // insns + MIPS + console bytes every frame (updated by irqRun's
       // updateStats below via updatePiLinuxStatus).
       mode = PI_LINUX_MODE;
+      let bootInfo = null;
       if (WORKER_MODE) {
         setStatus('booting pi-linux in worker mode — loading kernel8.img…');
         await bootPiLinuxWorker();
       } else {
-        await bootPiLinux();
+        bootInfo = await bootPiLinux();
       }
       // Whole-VM snapshots live on the main-thread PiEmu; the worker owns
       // its own instance, so hide that panel in worker mode.
@@ -1940,9 +2062,14 @@ async function run() {
       if (piLinuxInfo) piLinuxInfo.hidden = false;
       updatePiProgress(stats.emuMs > 0
         ? (stats.insns / stats.emuMs / 1000).toFixed(2) : '—');
+      const snapSuffix = bootInfo && bootInfo.note ? ' — ' + bootInfo.note : '';
       setStatus(WORKER_MODE
         ? `booted — pi-linux on own core — real kernel8.img executing (worker mode, progress below) — UI stays responsive`
-        : `booted — pi-linux on own core — real kernel8.img executing (progress below) — Save/Restore VM skips the cold boot`
+        : bootInfo && bootInfo.restored
+          ? `booted — RESTORED VM (default snapshot) — not a cold boot — prompt ready ` +
+            `(${compactInsns(stats.insns)} insns) — Save/Restore VM still works${snapSuffix}`
+          : `booted — pi-linux on own core — real kernel8.img executing (progress below) — ` +
+            `cold boot (default snapshot not used)${snapSuffix}`
       );
     } else if (sel === PI_LINUX_SMP_MODE) {
       // Worker mode owns a single PiEmu and has no PiEmu4 path: keep it
@@ -2036,6 +2163,18 @@ window.addEventListener('error', (e) => {
 });
 
 runBtn.addEventListener('click', run);
+
+// Cold boot: bypass the precomputed default snapshot once and run the real
+// kernel8.img from scratch (also available as ?coldboot=1 on page load).
+// Named snapshots are untouched — this only changes the initial seed.
+try {
+  coldBootBtn.addEventListener('click', () => {
+    if (progSel.value !== PI_LINUX_MODE) progSel.value = PI_LINUX_MODE;
+    forceColdBootOnce = true;
+    setStatus('cold boot requested — running the real kernel8.img from scratch…');
+    run();
+  });
+} catch (_) {}
 
 // M70 Copy Log: copy the whole terminal text to the clipboard (execCommand
 // fallback included — the async API needs a secure context and rejects on

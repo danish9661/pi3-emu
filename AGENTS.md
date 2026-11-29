@@ -3219,6 +3219,12 @@ The dominant post-boot shell fallback words are PAC/AUT hints (~40% of fallbacks
 - Battery: smoke 25/25, fuzzer 1218/1218 both, simd 309/309, mmu-tlb 18/18, pw-pi-linux 8/8, snapshot E2E ok.
 - **Correction (M138):** the "20M pin unchanged" claim above came from a STALE debug binary (`test/linux-triage.mjs` runs `target/debug/examples/triage`, which had not been rebuilt after the bootargs edit). With a freshly built example the true post-M137 pin is `pc=0xffffffc0082de720 x0=0xffffffc0095bedc0 fault=null` at both slice sizes; the test is re-pinned. Rebuild examples before any pin verdict (M117 stale-binary trap again).
 
+### M139 — default precomputed snapshot: instant shell on first Run
+
+- `scripts/make-default-snapshot.mjs` boots the real image in Node via the same wasm core, waits for `~ #` at ~442.5 M instructions, and writes a 54 MB v3 snapshot blob to `public/snapshots/pi-linux-shell.bin` plus `manifest.json` (coreRev, fingerprint, insnsAtPrompt, blob, bytes, ips, slice). `vite.config.js` bakes `__PI3_BUILD_REV__` from git HEAD; `src/main.js` auto-restores the default snapshot on pi-linux Run only when manifest.coreRev matches and `snapshot_fingerprint()` validates, otherwise cold-boots with a clear status. `?coldboot=1` / Cold boot button forces a real boot. Named snapshot UI unchanged.
+- Verified: Playwright on a fresh preview — `~ #` in **2031 ms** (was ~22 s cold), status reads `RESTORED VM (default snapshot) — not a cold boot`, typed `echo SNAP_OK` round-trips, zero page errors; blob 55,835,551 B. Regenerate the blob/manifest whenever the core's guest-visible state layout changes (fingerprint covers blobs/IPS/quiet/version but not code-only changes).
+- Snapshot is explicitly labelled as restored — it is not a cold boot and must not be reported as one.
+
 ## Key risks (M49: unicorn retired — the first two risks below are closed)
 
 - ~~Core patch (Phase 1) is the big unknown~~ CLOSED by the M49 removal:

@@ -1,4 +1,27 @@
 import { defineConfig } from 'vite';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { dirname, join } from 'node:path';
+
+// Build revision baked into the bundle. The precomputed pi-linux snapshot
+// (public/snapshots/) is generated against one specific pi-cpu wasm build;
+// the core's own fingerprint does NOT cover Rust/core changes (M133), so
+// main.js only auto-restores the blob when this rev matches the manifest's
+// `coreRev`. A mismatch means "cold boot" — always correct, just slower.
+// `dev` is the safe fallback outside a git checkout / on tooling failure.
+const ROOT = dirname(fileURLToPath(import.meta.url));
+function buildRev() {
+  try {
+    // An explicit snapshot-format revision, NOT the git HEAD: every commit
+    // would otherwise invalidate the precomputed blob. Bump this file only
+    // when the core state layout/ABI changes enough that the saved VM must
+    // be regenerated (scripts/make-default-snapshot.mjs).
+    return readFileSync(join(ROOT, 'scripts', 'snapshot-rev.txt'), 'utf8').trim() || 'dev';
+  } catch (_) {
+    return 'dev';
+  }
+}
+const PI3_BUILD_REV = buildRev();
 
 // Cross-Origin Isolation (COI) headers. The qemu-wasm Linux engine uses
 // SharedArrayBuffer (pthread build), which requires the page to be
@@ -30,5 +53,8 @@ function coiHeadersPlugin() {
 
 export default defineConfig({
   base: './',
+  define: {
+    __PI3_BUILD_REV__: JSON.stringify(PI3_BUILD_REV),
+  },
   plugins: [coiHeadersPlugin()],
 });

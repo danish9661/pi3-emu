@@ -299,6 +299,17 @@ button:disabled {
   max-width: 22ch;
 }
 
+/* Secondary action: skip the precomputed snapshot and boot from scratch. */
+#coldBoot {
+  background: #2b3a4a;
+  padding: 8px 10px;
+  font-size: 12px;
+}
+
+#coldBoot[hidden] {
+  display: none;
+}
+
 .snap-meta {
   color: #7f8c99;
   font-size: 11px;

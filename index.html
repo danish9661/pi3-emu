@@ -95,6 +95,7 @@
           <button id="resetSnap" type="button" title="Forget the default VM snapshot (kept for older flows)">Forget VM</button>
           <span id="snapMeta" class="snap-meta">run pi-linux to save a VM snapshot</span>
         </span>
+        <button id="coldBoot" type="button" hidden title="Skip the precomputed default snapshot and cold-boot the real kernel8.img from scratch">Cold boot</button>
         <span id="status">loading...</span>
       </div>
       <div id="stats"></div>
@@ -112,7 +113,7 @@
           <span class="k">insns/s</span> <span id="piIps">—</span>
           <span class="k" id="piCoreLine" hidden>cpus <strong id="piCores">c0..c3 waiting</strong></span>
         </div>
-        <div class="hint">Quiet kernel boot: the console stays short while initcalls run (billions of instructions) — watch the progress line above, plus clearly labelled <code>[pi3 boot]</code> lines in the console. <code>shell ready</code> appears only when the real <code>~ #</code> prompt arrives.</div>
+        <div class="hint">pi-linux starts from a precomputed whole-VM snapshot at <code>~ #</code> (restore in seconds). Use <b>Cold boot</b> to run the real kernel8.img from scratch — quiet boot keeps the console short while initcalls run, so watch the progress line and the labelled <code>[pi3 boot]</code> lines. <code>shell ready</code> appears only at the real prompt (or when a snapshot is restored).</div>
         <div class="hint" id="piSmpHint" hidden>pi-linux-smp uses four pi-cpu cores sharing one 512 MB RAM and the real kernel8.img. Cores 1..3 are released from the DTB spin table. Whole-VM Save/Restore and key injection wait on new PiEmu4 exports; the four core rows are in the stats line.</div>
       </div>
       <div id="linuxBoot" class="hint" hidden></div>
