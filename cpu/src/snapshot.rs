@@ -1,0 +1,1005 @@
+//! Whole-VM snapshot blob for pi-cpu (pi-linux restore-to-shell in <5 s).
+//!
+//! Derivation / attribution
+//! ------------------------
+//! Design follows the sbc-emu decision record `decisions.md` D4
+//! ("snapshot file": a whole-machine image you save and hand back to the
+//! emulator, not a filesystem-only disk dump). The binary format here is
+//! original to pi3-emu, but the *idea* — one versioned, self-describing
+//! blob carrying CPU + bus + run state, with sparse guest RAM — comes from
+//! that work. sbc-emu is BSD-3-Clause licensed; thanks to its authors.
+//!
+//! Format (all integers little-endian, no serde, no host word sizes)
+//! ---------------------------------------------------------------
+//! ```text
+//!  0..8    MAGIC = "PI3SNAP1"
+//!  8..12   VERSION u32 (currently 1)
+//! 12..20   guest_insns u64      (Runner::n  -- also used by info())
+//! 20..28   vt_us       u64      (Bus::vt_us -- also used by info())
+//! 28..32   ram_len     u32      (Bus::mem.len(), always explicit u32)
+//! 32..40   total_len   u64      (whole blob length; early truncation check)
+//! 40..     sections: [ tag u32 | len u32 | payload          ]
+//!                    tag 1 = CPU, 2 = BUS, 3 = RAM, 4 = RUNNER
+//! ```
+//! RAM is SPARSE: only non-zero 4 KiB pages are stored, as
+//! `[ page_count u32 | (page_index u32 | 4096 bytes) * count ]`. A 512 MB
+//! Linux RAM image therefore produces ~30-60 MB, and neither save nor
+//! restore ever allocates a second 512 MB buffer.
+//!
+//! Compatibility notes
+//! -------------------
+//! * No JIT caches, JIT hit tables or wasm region pools are serialized.
+//!   `restore()` clears the public JIT handles so generated code is
+//!   rebuilt (if the host enables it) against the restored state.
+//! * Six `Runner` resume fields (`saved_pc`, `saved_daif`, `resume_armed`,
+//!   `vector_pending`, `mbox_last_seen`, `mbox_daif_last`) are private to
+//!   `runner.rs` and therefore invisible to this sibling module. They are
+//!   held as reserved, zero-filled slots in the RUNNER section so the v1
+//!   layout is stable; expose them (or add accessors) in `runner.rs` to
+//!   make snapshots taken *mid-IRQ-delivery* fully lossless. A snapshot
+//!   taken from the browser between rAF frames (the intended use) has
+//!   them at their defaults, so this does not affect restore-to-shell.
+//! * `AF` permission checking is not enabled in the core; nothing to do
+//!   here. Everything else in Cpu/Bus is carried verbatim.
+
+use crate::runner::Runner;
+use crate::{Bus, Cpu, Fault};
+
+pub const MAGIC: &[u8; 8] = b"PI3SNAP1";
+const VERSION: u32 = 1;
+const HEADER_LEN: usize = 40;
+const PAGE: usize = 4096;
+
+const S_CPU: u32 = 1;
+const S_BUS: u32 = 2;
+const S_RAM: u32 = 3;
+const S_RUN: u32 = 4;
+
+// Hostile-blob caps. A real Linux snapshot has ~4 MB of SD disk, a few KB
+// of FIFOs and ~30-60 MB of sparse RAM; these are generous but bounded.
+const CAP_BYTES: usize = 256 * 1024 * 1024;
+const CAP_SECTORS: usize = 65536;
+const CAP_ITEMS: usize = 1 << 20;
+
+// ---------------------------------------------------------------------------
+// Little-endian writer (into a Vec<u8>; no allocation per field)
+// ---------------------------------------------------------------------------
+
+trait Put {
+    fn p_u8(&mut self, v: u8);
+    fn p_u16(&mut self, v: u16);
+    fn p_u32(&mut self, v: u32);
+    fn p_u64(&mut self, v: u64);
+    fn p_u128(&mut self, v: u128);
+    fn p_bool(&mut self, v: bool) { self.p_u8(v as u8); }
+    fn p_f64(&mut self, v: f64) { self.p_u64(v.to_bits()); }
+    fn p_bytes(&mut self, v: &[u8]);
+    fn p_u32s(&mut self, v: &[u32]) { for x in v { self.p_u32(*x); } }
+    fn p_u64s(&mut self, v: &[u64]) { for x in v { self.p_u64(*x); } }
+    fn p_u128s(&mut self, v: &[u128]) { for x in v { self.p_u128(*x); } }
+    fn p_bools(&mut self, v: &[bool]) { for x in v { self.p_bool(*x); } }
+    fn p_opt_u64(&mut self, v: Option<u64>) {
+        self.p_bool(v.is_some());
+        if let Some(x) = v { self.p_u64(x); }
+    }
+    fn p_str(&mut self, s: &str) {
+        self.p_u32(s.len() as u32);
+        self.p_bytes(s.as_bytes());
+    }
+}
+
+impl Put for Vec<u8> {
+    fn p_u8(&mut self, v: u8) { self.push(v); }
+    fn p_u16(&mut self, v: u16) { self.extend_from_slice(&v.to_le_bytes()); }
+    fn p_u32(&mut self, v: u32) { self.extend_from_slice(&v.to_le_bytes()); }
+    fn p_u64(&mut self, v: u64) { self.extend_from_slice(&v.to_le_bytes()); }
+    fn p_u128(&mut self, v: u128) { self.extend_from_slice(&v.to_le_bytes()); }
+    fn p_bytes(&mut self, v: &[u8]) { self.extend_from_slice(v); }
+}
+
+// ---------------------------------------------------------------------------
+// Bounds-checked reader. Methods return zero/default on truncation and latch
+// the first error, so the field lists below stay readable. `finish()` is
+// called once per section (and again at the top level).
+// ---------------------------------------------------------------------------
+
+struct R<'a> {
+    d: &'a [u8],
+    p: usize,
+    err: Option<&'static str>,
+}
+
+impl<'a> R<'a> {
+    fn new(d: &'a [u8]) -> Self { R { d, p: 0, err: None } }
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        if self.err.is_some() { return None; }
+        match self.p.checked_add(n) {
+            Some(e) if e <= self.d.len() => {
+                let s = &self.d[self.p..e];
+                self.p = e;
+                Some(s)
+            }
+            _ => { self.err = Some("truncated snapshot"); None }
+        }
+    }
+    fn u8(&mut self) -> u8 { self.take(1).map_or(0, |s| s[0]) }
+    fn u16(&mut self) -> u16 {
+        self.take(2).map_or(0, |s| u16::from_le_bytes([s[0], s[1]]))
+    }
+    fn u32(&mut self) -> u32 {
+        self.take(4).map_or(0, |s| {
+            u32::from_le_bytes([s[0], s[1], s[2], s[3]])
+        })
+    }
+    fn u64(&mut self) -> u64 {
+        self.take(8).map_or(0, |s| {
+            let mut b = [0u8; 8]; b.copy_from_slice(s); u64::from_le_bytes(b)
+        })
+    }
+    fn u128(&mut self) -> u128 {
+        self.take(16).map_or(0, |s| {
+            let mut b = [0u8; 16]; b.copy_from_slice(s); u128::from_le_bytes(b)
+        })
+    }
+    fn i64(&mut self) -> i64 { self.u64() as i64 }
+    fn boolean(&mut self) -> bool { self.u8() != 0 }
+    fn f64(&mut self) -> f64 { f64::from_bits(self.u64()) }
+
+    /// Exactly `n` raw bytes (for fixed-size arrays, which the writer emits
+    /// WITHOUT a length prefix). Truncation latches the same error.
+    fn raw(&mut self, n: usize) -> Vec<u8> {
+        self.take(n).map_or_else(Vec::new, |s| s.to_vec())
+    }
+
+    /// Length-prefixed byte vector with a hard cap.
+    fn bytes(&mut self, cap: usize) -> Vec<u8> {
+        let n = self.u32() as usize;
+        if n > cap {
+            if self.err.is_none() { self.err = Some("snapshot field too large"); }
+            return Vec::new();
+        }
+        self.take(n).map_or_else(Vec::new, |s| s.to_vec())
+    }
+    fn vec_u32(&mut self, cap: usize) -> Vec<u32> {
+        let n = self.u32() as usize;
+        if n > cap {
+            if self.err.is_none() { self.err = Some("snapshot u32 array too large"); }
+            return Vec::new();
+        }
+        let mut v = Vec::with_capacity(n);
+        for _ in 0..n { v.push(self.u32()); }
+        v
+    }
+    fn vec_u64(&mut self, cap: usize) -> Vec<u64> {
+        let n = self.u32() as usize;
+        if n > cap {
+            if self.err.is_none() { self.err = Some("snapshot u64 array too large"); }
+            return Vec::new();
+        }
+        let mut v = Vec::with_capacity(n);
+        for _ in 0..n { v.push(self.u64()); }
+        v
+    }
+    fn opt_u64(&mut self) -> Option<u64> {
+        let present = self.boolean();
+        if present { Some(self.u64()) } else { None }
+    }
+    fn string(&mut self) -> String {
+        let b = self.bytes(4096);
+        String::from_utf8_lossy(&b).into_owned()
+    }
+    fn finish(&self) -> Result<(), &'static str> {
+        if let Some(e) = self.err { return Err(e); }
+        if self.p != self.d.len() { return Err("snapshot section length mismatch"); }
+        Ok(())
+    }
+    fn finish_allow_tail(&self) -> Result<(), &'static str> {
+        self.err.map_or(Ok(()), Err)
+    }
+}
+
+fn put_bytes_vec(w: &mut Vec<u8>, v: &[u8]) {
+    w.p_u32(v.len() as u32);
+    w.p_bytes(v);
+}
+fn put_u32_vec(w: &mut Vec<u8>, v: &[u32]) {
+    w.p_u32(v.len() as u32);
+    w.p_u32s(v);
+}
+fn put_u64_vec(w: &mut Vec<u8>, v: &[u64]) {
+    w.p_u32(v.len() as u32);
+    w.p_u64s(v);
+}
+
+// ---------------------------------------------------------------------------
+// Cpu
+// ---------------------------------------------------------------------------
+
+fn put_cpu(w: &mut Vec<u8>, c: &Cpu) {
+    w.p_u64s(&c.x);
+    w.p_u64(c.sp);
+    w.p_u64(c.pc);
+    w.p_u128s(&c.q);
+    w.p_u64(c.vbar_el1);
+    w.p_u8(c.daif);
+    w.p_u64(c.elr_el1);
+    w.p_u64(c.spsr_el1);
+    w.p_u64(c.spsr_el2);
+    w.p_u64(c.elr_el2);
+    w.p_u64(c.sp_el1);
+    w.p_u8(c.cur_el);
+    w.p_bool(c.spsr_el2_msrd);
+    w.p_u64(c.sp_el0);
+    w.p_u64(c.hwatch);
+    w.p_u32(c.htrace);
+    w.p_u64(c.tpidr_el1);
+    w.p_u64(c.tpidrro_el0);
+    w.p_u64(c.tpidr_el0);
+    // Exclusive monitor (M69).
+    w.p_u64(c.excl_addr);
+    w.p_u64(c.excl_val);
+    w.p_u64(c.excl_size);
+    w.p_bool(c.excl_valid);
+    w.p_u64(c.esr_el1);
+    w.p_u64(c.far_el1);
+    w.p_bool(c.abort_pending);
+    w.p_bool(c.n);
+    w.p_bool(c.z);
+    w.p_bool(c.c);
+    w.p_bool(c.v);
+    w.p_u32(c.fpsr_cum);
+}
+
+fn get_cpu(r: &mut R, c: &mut Cpu) {
+    for v in c.x.iter_mut() { *v = r.u64(); }
+    c.sp = r.u64();
+    c.pc = r.u64();
+    for v in c.q.iter_mut() { *v = r.u128(); }
+    c.vbar_el1 = r.u64();
+    c.daif = r.u8();
+    c.elr_el1 = r.u64();
+    c.spsr_el1 = r.u64();
+    c.spsr_el2 = r.u64();
+    c.elr_el2 = r.u64();
+    c.sp_el1 = r.u64();
+    c.cur_el = r.u8();
+    c.spsr_el2_msrd = r.boolean();
+    c.sp_el0 = r.u64();
+    c.hwatch = r.u64();
+    c.htrace = r.u32();
+    c.tpidr_el1 = r.u64();
+    c.tpidrro_el0 = r.u64();
+    c.tpidr_el0 = r.u64();
+    c.excl_addr = r.u64();
+    c.excl_val = r.u64();
+    c.excl_size = r.u64();
+    c.excl_valid = r.boolean();
+    c.esr_el1 = r.u64();
+    c.far_el1 = r.u64();
+    c.abort_pending = r.boolean();
+    c.n = r.boolean();
+    c.z = r.boolean();
+    c.c = r.boolean();
+    c.v = r.boolean();
+    c.fpsr_cum = r.u32();
+}
+
+// ---------------------------------------------------------------------------
+// Bus. RAM and tmr/smp backings go in the same section (explicit lengths);
+// only guest RAM is split into its own sparse section.
+// ---------------------------------------------------------------------------
+
+fn put_bus(w: &mut Vec<u8>, b: &Bus) {
+    // Mode + virtual clock.
+    w.p_bool(b.linux_mode);
+    w.p_bool(b.linux_quiet);
+    w.p_u64(b.vt_ips);
+    w.p_u64(b.vt_us);
+    // System timer window (own 4K backing) + compares/pending/crossed/done.
+    w.p_bytes(&b.tmr_mem);
+    w.p_u32s(&b.tmr_compares);
+    w.p_u32(b.tmr_pending);
+    w.p_bools(&b.tmr_crossed);
+    w.p_u32(b.tmr_last_cs);
+    w.p_bool(b.tmr_done);
+    // GPIO.
+    w.p_u32(b.gpio_in);
+    w.p_u32(b.gpio_prev_in);
+    w.p_u32(b.gpio_out);
+    w.p_u32(b.gpio_eds);
+    w.p_u32s(&b.gpio_fsel);
+    w.p_u32s(&b.gpio_en);
+    // Legacy IC + host-assisted IRQ_RET magic.
+    w.p_u32(b.ic_en0);
+    w.p_u32(b.ic_en1);
+    w.p_u32(b.ic_en2);
+    w.p_bool(b.irq_ret_pending);
+    // PL011 UART0.
+    w.p_u32(b.uart0_cr);
+    w.p_u32(b.uart0_lcrh);
+    w.p_u32(b.uart0_ibrd);
+    w.p_u32(b.uart0_fbrd);
+    w.p_u32(b.uart0_imsc);
+    put_bytes_vec(w, &b.uart0_rx);
+    // MMIO census (diagnostic counters, kept for trajectory fidelity).
+    w.p_bool(b.mmio_census);
+    for x in [
+        b.census_uart, b.census_tmr, b.census_gpio, b.census_ic, b.census_mbox,
+        b.census_sd, b.census_local, b.census_miniuart, b.census_i2c,
+        b.census_spi, b.census_pwm, b.census_smp, b.census_mmu, b.census_misc,
+    ] { w.p_u64(x); }
+    // Stage-1 MMU + TLB (injective tag/gen, PA, AP, generation).
+    w.p_u64(b.mmu_sctlr);
+    w.p_u64(b.mmu_tcr);
+    w.p_u64(b.mmu_ttbr0);
+    w.p_u64(b.mmu_ttbr1);
+    w.p_u64(b.mmu_mair);
+    w.p_u64(b.par_el1);
+    w.p_u64s(&b.tlb_tag);
+    w.p_u64s(&b.tlb_tgen);
+    w.p_u64s(&b.tlb_pa);
+    w.p_bytes(&b.tlb_ap);
+    w.p_u64(b.tlb_gen);
+    // wasm micro-TLB: ALWAYS emitted (zeros on native) so the blob layout is
+    // identical between the native harness and the browser.
+    #[cfg(target_arch = "wasm32")]
+    {
+        w.p_u64(b.jit_utlb_gen);
+        w.p_u64s(&b.jit_utlb_tag);
+        for x in b.jit_utlb_delta.iter() { w.p_u64(*x as u64); }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        w.p_u64(0);
+        for _ in 0..128 { w.p_u64(0); }
+        for _ in 0..128 { w.p_u64(0); }
+    }
+    w.p_u8(b.cpu_el);
+    // ARM arch timer (CNTP + CNTV).
+    w.p_u64(b.cntpct);
+    w.p_u64(b.cntp_cval);
+    w.p_u32(b.cntp_ctl);
+    w.p_bool(b.cntp_istatus);
+    w.p_bool(b.cntp_fired);
+    w.p_u64(b.cntv_cval);
+    w.p_u32(b.cntv_ctl);
+    w.p_f64(b.vt_us_f);
+    // SDHCI staging + disk (raw 512-byte sectors, length-prefixed).
+    w.p_u32(b.sd_arg);
+    w.p_u32(b.sd_cmd);
+    w.p_u32(b.sd_resp0);
+    w.p_bytes(&b.sd_stage);
+    w.p_u32(b.sd_irpt);
+    w.p_u32(b.sd_disk.len() as u32);
+    for s in b.sd_disk.iter() { w.p_bytes(s); }
+    w.p_bool(b.sd_done);
+    // AUX mini UART 1.
+    w.p_u32s(&b.uart1_back);
+    w.p_bool(b.uart1_enabled);
+    w.p_bool(b.uart1_line_start);
+    // RNG / thermal / AUX UART 2-5 / USB DONE.
+    w.p_u32(b.rng_ctrl);
+    w.p_u64(b.mio_last);
+    w.p_u8(b.rng_avail);
+    w.p_u32(b.rng_seed);
+    w.p_u32(b.therm_ctl);
+    for a in b.uart25_back.iter() { w.p_u32s(a); }
+    w.p_bools(&b.uart25_enabled);
+    w.p_bool(b.usb_done);
+    // DWC2 OTG core + host channels.
+    w.p_u32s(&b.usb_glb);
+    w.p_u32s(&b.usb_hreg0);
+    for a in b.usb_hch.iter() { w.p_u32s(a); }
+    w.p_u32(b.usb_frame);
+    w.p_u32(b.usb_sof_ticks);
+    w.p_bool(b.usb_hprt_conn);
+    // LAN7800.
+    w.p_bytes(&b.usb_mac);
+    w.p_bool(b.usb_link_up);
+    put_bytes_vec(w, &b.usb_rx);
+    put_bytes_vec(w, &b.usb_tx);
+    w.p_bytes(&b.usb_setup);
+    w.p_bool(b.usb_setup_valid);
+    put_bytes_vec(w, &b.usb_loopback);
+    // I2C / SPI.
+    w.p_u32s(&b.i2c_back);
+    w.p_u32(b.i2c_pub_c);
+    w.p_u32(b.i2c_pub_s);
+    w.p_u32(b.spi_pub_cs);
+    w.p_u32(b.i2c_c);
+    w.p_bool(b.i2c_sdone);
+    w.p_u32(b.i2c_dlen);
+    w.p_u32(b.i2c_addr);
+    w.p_u32(b.i2c_counter);
+    w.p_u32(b.i2c_reg);
+    w.p_bytes(&b.i2c_resp);
+    w.p_bytes(&b.i2c_fifo);
+    put_bytes_vec(w, &b.spi_tx);
+    put_bytes_vec(w, &b.spi_rx);
+    w.p_u8(b.spi_cmd);
+    w.p_bool(b.spi_ta);
+    w.p_bool(b.spi_sdone);
+    w.p_bytes(&b.spi_fifo);
+    w.p_bool(b.spi_cs_dirty.is_some());
+    if let Some(v) = b.spi_cs_dirty { w.p_u32(v); }
+    w.p_bool(b.spi_done);
+    // VideoCore mailbox + framebuffer geometry.
+    w.p_bool(b.mbx_pending);
+    w.p_u32(b.mbx_addr);
+    w.p_u32(b.mbx_last_write);
+    w.p_u32(b.mbx_pub_read);
+    w.p_u32(b.mbx_pub_status);
+    w.p_bool(b.mbx_cnf_irqen);
+    w.p_bool(b.mbox_prev_live);
+    w.p_bool(b.mbox_drain_log);
+    // Watch/diagnostic state (zero-cost when unarmed; kept for exactness).
+    w.p_bool(b.wwatch_on);
+    w.p_u64(b.wwatch_pa);
+    w.p_u64(b.wwatch_len);
+    w.p_u64(b.wwatch_hits);
+    w.p_bool(b.tlb_audit);
+    w.p_u64(b.tlb_audit_mismatch);
+    // Local block latches + framebuffer.
+    w.p_u32(b.local_timer_ctl0);
+    w.p_u32(b.local_mbox_ctl0);
+    w.p_u32(b.local_gpu_routing);
+    w.p_u32(b.fb_w);
+    w.p_u32(b.fb_h);
+    w.p_u32(b.fb_depth);
+    w.p_u32(b.fb_pitch);
+    w.p_bool(b.fb_ready);
+    // DMA (16 channels, ENABLE page, per-channel latches).
+    w.p_u32s(&b.dma_back);
+    w.p_u32s(&b.dma_en_back);
+    w.p_bool(b.dma_end);
+    w.p_bool(b.dma_int);
+    w.p_bools(&b.dma_end_ch);
+    w.p_bools(&b.dma_int_ch);
+    w.p_bools(&b.dma_ack_ch);
+    w.p_u32(b.dma_last_cs);
+    w.p_u32s(&b.dma_last_cs_ch);
+    w.p_u64(b.dma_chains_run);
+    w.p_u64(b.dma_sdhost_hits);
+    w.p_u32(b.dma_last_dst_sample);
+    w.p_u16(b.dma_last_dst_magic);
+    w.p_bool(b.dma_trace);
+    // MMU_CTL compat window.
+    w.p_u32(b.mmu_ctl_cell);
+    w.p_u32(b.mmu_done_cell);
+    w.p_bool(b.mmu_loose);
+    // SMP spin-table backing (sdhost owns the address in linux_mode).
+    w.p_bytes(&b.smp_mem);
+    // sdhost controller state (QEMU bcm2835_sdhost.c layout).
+    w.p_u32(b.sdh_cmd);
+    w.p_u32(b.sdh_cmdarg);
+    w.p_u32(b.sdh_status);
+    w.p_u32s(&b.sdh_rsp);
+    w.p_u32(b.sdh_cfg);
+    w.p_u32(b.sdh_edm);
+    w.p_u32(b.sdh_vdd);
+    w.p_u32(b.sdh_hbct);
+    w.p_u32(b.sdh_hblc);
+    w.p_u32s(&b.sdh_fifo);
+    w.p_u64(b.sdh_fifo_pos as u64);
+    w.p_u64(b.sdh_fifo_len as u64);
+    w.p_u32(b.sdh_datacnt);
+    w.p_bool(b.sdh_app_cmd);
+    w.p_bool(b.sdh_ocr_ready);
+    w.p_bool(b.sdh_read_active);
+    w.p_u64(b.sdh_read_sec as u64);
+    w.p_u32(b.sdh_read_off);
+    w.p_u32(b.sdh_prefill_skip);
+    w.p_bool(b.sdh_write_active);
+    w.p_u64(b.sdh_write_sec as u64);
+    w.p_u32(b.sdh_write_off);
+    w.p_bytes(&b.sdh_write_buf[..]);
+    w.p_u64(b.sdh_shadow_sec as u64);
+    w.p_u32(b.sdh_shadow_len);
+    w.p_bytes(&b.sdh_shadow_buf[..]);
+    w.p_bool(b.sdh_write_done);
+    w.p_bool(b.sdh_storm_watch);
+    w.p_u32(b.sdh_storm_count);
+    w.p_u64(b.sdh_storm_n);
+    w.p_u64(b.sdh_storm_pc);
+    w.p_u64(b.sdh_chunk_n);
+    w.p_u64(b.sdh_chunk_pc);
+    w.p_u64(b.exc_n);
+    w.p_u64(b.cpu_pc);
+    // PWM.
+    w.p_u32s(&b.pwm_back);
+    w.p_u32(b.pwm_ctl);
+    w.p_u32(b.pwm_last_ctl);
+    put_u32_vec(w, &b.pwm_fifo);
+    put_u32_vec(w, &b.pwm_ring);
+    w.p_u64(b.pwm_drained);
+    // Pending console bytes (the UI normally drains these per frame).
+    put_bytes_vec(w, &b.console);
+}
+
+fn get_bus(r: &mut R, b: &mut Bus) {
+    b.linux_mode = r.boolean();
+    b.linux_quiet = r.boolean();
+    b.vt_ips = r.u64();
+    b.vt_us = r.u64();
+    b.tmr_mem = r.raw(0x1000); // fixed 4096-byte timer window
+    for v in b.tmr_compares.iter_mut() { *v = r.u32(); }
+    b.tmr_pending = r.u32();
+    for v in b.tmr_crossed.iter_mut() { *v = r.boolean(); }
+    b.tmr_last_cs = r.u32();
+    b.tmr_done = r.boolean();
+    b.gpio_in = r.u32();
+    b.gpio_prev_in = r.u32();
+    b.gpio_out = r.u32();
+    b.gpio_eds = r.u32();
+    for v in b.gpio_fsel.iter_mut() { *v = r.u32(); }
+    for v in b.gpio_en.iter_mut() { *v = r.u32(); }
+    b.ic_en0 = r.u32();
+    b.ic_en1 = r.u32();
+    b.ic_en2 = r.u32();
+    b.irq_ret_pending = r.boolean();
+    b.uart0_cr = r.u32();
+    b.uart0_lcrh = r.u32();
+    b.uart0_ibrd = r.u32();
+    b.uart0_fbrd = r.u32();
+    b.uart0_imsc = r.u32();
+    b.uart0_rx = r.bytes(CAP_BYTES);
+    b.mmio_census = r.boolean();
+    b.census_uart = r.u64();
+    b.census_tmr = r.u64();
+    b.census_gpio = r.u64();
+    b.census_ic = r.u64();
+    b.census_mbox = r.u64();
+    b.census_sd = r.u64();
+    b.census_local = r.u64();
+    b.census_miniuart = r.u64();
+    b.census_i2c = r.u64();
+    b.census_spi = r.u64();
+    b.census_pwm = r.u64();
+    b.census_smp = r.u64();
+    b.census_mmu = r.u64();
+    b.census_misc = r.u64();
+    b.mmu_sctlr = r.u64();
+    b.mmu_tcr = r.u64();
+    b.mmu_ttbr0 = r.u64();
+    b.mmu_ttbr1 = r.u64();
+    b.mmu_mair = r.u64();
+    b.par_el1 = r.u64();
+    for v in b.tlb_tag.iter_mut() { *v = r.u64(); }
+    for v in b.tlb_tgen.iter_mut() { *v = r.u64(); }
+    for v in b.tlb_pa.iter_mut() { *v = r.u64(); }
+    for v in b.tlb_ap.iter_mut() { *v = r.u8(); }
+    b.tlb_gen = r.u64();
+    #[cfg(target_arch = "wasm32")]
+    {
+        b.jit_utlb_gen = r.u64();
+        for v in b.jit_utlb_tag.iter_mut() { *v = r.u64(); }
+        for v in b.jit_utlb_delta.iter_mut() { *v = r.u64() as i64; }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = r.u64();
+        for _ in 0..128 { let _ = r.u64(); }
+        for _ in 0..128 { let _ = r.u64(); }
+    }
+    b.cpu_el = r.u8();
+    b.cntpct = r.u64();
+    b.cntp_cval = r.u64();
+    b.cntp_ctl = r.u32();
+    b.cntp_istatus = r.boolean();
+    b.cntp_fired = r.boolean();
+    b.cntv_cval = r.u64();
+    b.cntv_ctl = r.u32();
+    b.vt_us_f = r.f64();
+    b.sd_arg = r.u32();
+    b.sd_cmd = r.u32();
+    b.sd_resp0 = r.u32();
+    b.sd_stage = {
+        let v = r.raw(512);
+        let mut a = [0u8; 512];
+        if v.len() == 512 { a.copy_from_slice(&v); }
+        else if !v.is_empty() && r.err.is_none() { r.err = Some("bad sd_stage size"); }
+        a
+    };
+    b.sd_irpt = r.u32();
+    let nsec = r.u32() as usize;
+    if nsec > CAP_SECTORS {
+        if r.err.is_none() { r.err = Some("snapshot sd_disk too large"); }
+        b.sd_disk.clear();
+    } else {
+        b.sd_disk = Vec::with_capacity(nsec);
+        for _ in 0..nsec {
+            let v = r.raw(512);
+            let mut s = [0u8; 512];
+            if v.len() == 512 { s.copy_from_slice(&v); }
+            else if !v.is_empty() && r.err.is_none() { r.err = Some("bad sd sector size"); }
+            b.sd_disk.push(s);
+        }
+    }
+    b.sd_done = r.boolean();
+    for v in b.uart1_back.iter_mut() { *v = r.u32(); }
+    b.uart1_enabled = r.boolean();
+    b.uart1_line_start = r.boolean();
+    b.rng_ctrl = r.u32();
+    b.mio_last = r.u64();
+    b.rng_avail = r.u8();
+    b.rng_seed = r.u32();
+    b.therm_ctl = r.u32();
+    for a in b.uart25_back.iter_mut() { for v in a.iter_mut() { *v = r.u32(); } }
+    for v in b.uart25_enabled.iter_mut() { *v = r.boolean(); }
+    b.usb_done = r.boolean();
+    for v in b.usb_glb.iter_mut() { *v = r.u32(); }
+    for v in b.usb_hreg0.iter_mut() { *v = r.u32(); }
+    for a in b.usb_hch.iter_mut() { for v in a.iter_mut() { *v = r.u32(); } }
+    b.usb_frame = r.u32();
+    b.usb_sof_ticks = r.u32();
+    b.usb_hprt_conn = r.boolean();
+    let mac = r.raw(6);
+    if mac.len() == 6 { b.usb_mac.copy_from_slice(&mac); }
+    b.usb_link_up = r.boolean();
+    b.usb_rx = r.bytes(CAP_BYTES);
+    b.usb_tx = r.bytes(CAP_BYTES);
+    let setup = r.raw(8);
+    if setup.len() == 8 { b.usb_setup.copy_from_slice(&setup); }
+    b.usb_setup_valid = r.boolean();
+    b.usb_loopback = r.bytes(CAP_BYTES);
+    for v in b.i2c_back.iter_mut() { *v = r.u32(); }
+    b.i2c_pub_c = r.u32();
+    b.i2c_pub_s = r.u32();
+    b.spi_pub_cs = r.u32();
+    b.i2c_c = r.u32();
+    b.i2c_sdone = r.boolean();
+    b.i2c_dlen = r.u32();
+    b.i2c_addr = r.u32();
+    b.i2c_counter = r.u32();
+    b.i2c_reg = r.u32();
+    let resp = r.raw(4);
+    if resp.len() == 4 { b.i2c_resp.copy_from_slice(&resp); }
+    let fifo = r.raw(4);
+    if fifo.len() == 4 { b.i2c_fifo.copy_from_slice(&fifo); }
+    b.spi_tx = r.bytes(CAP_BYTES);
+    b.spi_rx = r.bytes(CAP_BYTES);
+    b.spi_cmd = r.u8();
+    b.spi_ta = r.boolean();
+    b.spi_sdone = r.boolean();
+    let sf = r.raw(4);
+    if sf.len() == 4 { b.spi_fifo.copy_from_slice(&sf); }
+    b.spi_cs_dirty = if r.boolean() { Some(r.u32()) } else { None };
+    b.spi_done = r.boolean();
+    b.mbx_pending = r.boolean();
+    b.mbx_addr = r.u32();
+    b.mbx_last_write = r.u32();
+    b.mbx_pub_read = r.u32();
+    b.mbx_pub_status = r.u32();
+    b.mbx_cnf_irqen = r.boolean();
+    b.mbox_prev_live = r.boolean();
+    b.mbox_drain_log = r.boolean();
+    b.wwatch_on = r.boolean();
+    b.wwatch_pa = r.u64();
+    b.wwatch_len = r.u64();
+    b.wwatch_hits = r.u64();
+    b.tlb_audit = r.boolean();
+    b.tlb_audit_mismatch = r.u64();
+    b.local_timer_ctl0 = r.u32();
+    b.local_mbox_ctl0 = r.u32();
+    b.local_gpu_routing = r.u32();
+    b.fb_w = r.u32();
+    b.fb_h = r.u32();
+    b.fb_depth = r.u32();
+    b.fb_pitch = r.u32();
+    b.fb_ready = r.boolean();
+    for v in b.dma_back.iter_mut() { *v = r.u32(); }
+    for v in b.dma_en_back.iter_mut() { *v = r.u32(); }
+    b.dma_end = r.boolean();
+    b.dma_int = r.boolean();
+    for v in b.dma_end_ch.iter_mut() { *v = r.boolean(); }
+    for v in b.dma_int_ch.iter_mut() { *v = r.boolean(); }
+    for v in b.dma_ack_ch.iter_mut() { *v = r.boolean(); }
+    b.dma_last_cs = r.u32();
+    for v in b.dma_last_cs_ch.iter_mut() { *v = r.u32(); }
+    b.dma_chains_run = r.u64();
+    b.dma_sdhost_hits = r.u64();
+    b.dma_last_dst_sample = r.u32();
+    b.dma_last_dst_magic = r.u16();
+    b.dma_trace = r.boolean();
+    b.mmu_ctl_cell = r.u32();
+    b.mmu_done_cell = r.u32();
+    b.mmu_loose = r.boolean();
+    let smp = r.raw(0x1000);
+    if smp.len() == 0x1000 { b.smp_mem.copy_from_slice(&smp); }
+    b.sdh_cmd = r.u32();
+    b.sdh_cmdarg = r.u32();
+    b.sdh_status = r.u32();
+    for v in b.sdh_rsp.iter_mut() { *v = r.u32(); }
+    b.sdh_cfg = r.u32();
+    b.sdh_edm = r.u32();
+    b.sdh_vdd = r.u32();
+    b.sdh_hbct = r.u32();
+    b.sdh_hblc = r.u32();
+    for v in b.sdh_fifo.iter_mut() { *v = r.u32(); }
+    b.sdh_fifo_pos = r.u64() as usize;
+    b.sdh_fifo_len = r.u64() as usize;
+    b.sdh_datacnt = r.u32();
+    b.sdh_app_cmd = r.boolean();
+    b.sdh_ocr_ready = r.boolean();
+    b.sdh_read_active = r.boolean();
+    b.sdh_read_sec = r.u64() as usize;
+    b.sdh_read_off = r.u32();
+    b.sdh_prefill_skip = r.u32();
+    b.sdh_write_active = r.boolean();
+    b.sdh_write_sec = r.u64() as usize;
+    b.sdh_write_off = r.u32();
+    let wb = r.raw(65536);
+    if wb.len() == 65536 { b.sdh_write_buf.copy_from_slice(&wb); }
+    b.sdh_shadow_sec = r.u64() as usize;
+    b.sdh_shadow_len = r.u32();
+    let sb = r.raw(65536);
+    if sb.len() == 65536 { b.sdh_shadow_buf.copy_from_slice(&sb); }
+    b.sdh_write_done = r.boolean();
+    b.sdh_storm_watch = r.boolean();
+    b.sdh_storm_count = r.u32();
+    b.sdh_storm_n = r.u64();
+    b.sdh_storm_pc = r.u64();
+    b.sdh_chunk_n = r.u64();
+    b.sdh_chunk_pc = r.u64();
+    b.exc_n = r.u64();
+    b.cpu_pc = r.u64();
+    for v in b.pwm_back.iter_mut() { *v = r.u32(); }
+    b.pwm_ctl = r.u32();
+    b.pwm_last_ctl = r.u32();
+    b.pwm_fifo = r.vec_u32(CAP_ITEMS);
+    b.pwm_ring = r.vec_u32(CAP_ITEMS);
+    b.pwm_drained = r.u64();
+    b.console = r.bytes(CAP_BYTES);
+
+    // Clamp host-derived indices into their model bounds so a corrupt blob
+    // cannot make later reads index out of range.
+    if b.sdh_fifo_pos > 16 { b.sdh_fifo_pos = 0; }
+    if b.sdh_fifo_len > 16 { b.sdh_fifo_len = 0; }
+    if b.sdh_read_sec > CAP_SECTORS { b.sdh_read_sec = 0; }
+    if b.sdh_write_sec > CAP_SECTORS { b.sdh_write_sec = 0; }
+    if b.sdh_shadow_sec > CAP_SECTORS { b.sdh_shadow_sec = 0; }
+}
+
+// ---------------------------------------------------------------------------
+// Sparse RAM
+// ---------------------------------------------------------------------------
+
+fn put_ram(w: &mut Vec<u8>, b: &Bus) {
+    let pages = b.mem.len().div_ceil(PAGE);
+    w.p_u32(pages as u32);
+    // Two passes: first count (so the header is exact), then write pages.
+    let mut count = 0u32;
+    for p in b.mem.chunks_exact(PAGE) {
+        if p.iter().any(|x| *x != 0) { count += 1; }
+    }
+    w.p_u32(count);
+    for (i, p) in b.mem.chunks_exact(PAGE).enumerate() {
+        if p.iter().any(|x| *x != 0) {
+            w.p_u32(i as u32);
+            w.p_bytes(p);
+        }
+    }
+}
+
+fn get_ram(r: &mut R, b: &mut Bus) -> Result<(), &'static str> {
+    let pages = r.u32() as usize;
+    if pages == 0 || pages > (CAP_BYTES / PAGE) {
+        return Err("bad snapshot RAM page count");
+    }
+    let need = pages.checked_mul(PAGE).ok_or("snapshot RAM too large")?;
+    if b.mem.len() != need {
+        // Rebuild the buffer only once, at the size the blob declares.
+        b.mem = vec![0u8; need];
+    } else {
+        b.mem.fill(0);
+    }
+    let count = r.u32() as usize;
+    if count > pages { return Err("bad snapshot sparse page count"); }
+    for _ in 0..count {
+        let idx = r.u32() as usize;
+        if idx >= pages { return Err("snapshot RAM page index out of range"); }
+        let off = idx * PAGE;
+        let page = r.take(PAGE).ok_or("truncated snapshot RAM page")?;
+        b.mem[off..off + PAGE].copy_from_slice(page);
+    }
+    r.finish()
+}
+
+// ---------------------------------------------------------------------------
+// Runner
+// ---------------------------------------------------------------------------
+
+fn put_runner(w: &mut Vec<u8>, r: &Runner) {
+    w.p_u64(r.budget);
+    w.p_u64(r.slice);
+    w.p_u64(r.press1);
+    w.p_u64(r.release1);
+    w.p_u64(r.press2);
+    w.p_u64(r.keybyte);
+    w.p_u64(r.keyat);
+    w.p_bool(r.key_done);
+    w.p_u32(r.keys.len() as u32);
+    for (at, byte) in r.keys.iter() { w.p_u64(*at); w.p_u8(*byte); }
+    w.p_u64(r.n);
+    // Fault as a string: format-stable across versions, easy to inspect.
+    match r.fault_string() {
+        Some(s) => { w.p_bool(true); w.p_str(s.as_str()); }
+        None => w.p_bool(false),
+    }
+    w.p_u64(r.irqs);
+    put_u64_vec(w, &r.irq_pcs);
+    put_u64_vec(w, &r.mbox_drains);
+    w.p_u64(r.steps);
+    w.p_u64(r.jumps);
+    // Reserved slots for the private resume fields (see module header).
+    // Keep the width stable so a later runner.rs change can fill them in
+    // without bumping VERSION.
+    w.p_opt_u64(None);  // saved_pc
+    w.p_u8(0);          // saved_daif
+    w.p_bool(false);    // resume_armed
+    w.p_opt_u64(None);  // vector_pending
+    w.p_u32(0);         // mbox_last_seen
+    w.p_u8(0x0f);       // mbox_daif_last
+}
+
+fn parse_fault(s: &str) -> Option<Fault> {
+    fn num(x: &str) -> Option<u64> {
+        let x = x.trim().trim_end_matches(')');
+        if let Some(h) = x.strip_prefix("0x") {
+            u64::from_str_radix(h, 16).ok()
+        } else {
+            x.parse::<u64>().ok()
+        }
+    }
+    for (pfx, f) in [
+        ("Illegal(", 0u8), ("UnmappedFetch(", 1), ("UnmappedData(", 2),
+        ("Translation(", 3), ("Permission(", 4), ("DataAbort(", 5),
+        ("El0Trap(", 6),
+    ] {
+        if let Some(rest) = s.strip_prefix(pfx) {
+            let v = num(rest)?;
+            return Some(match f {
+                0 => Fault::Illegal(v as u32),
+                1 => Fault::UnmappedFetch(v),
+                2 => Fault::UnmappedData(v),
+                3 => Fault::Translation(v),
+                4 => Fault::Permission(v),
+                5 => Fault::DataAbort(v),
+                _ => Fault::El0Trap(v),
+            });
+        }
+    }
+    None
+}
+
+fn get_runner(r: &mut R, runner: &mut Runner) -> Result<(), &'static str> {
+    runner.budget = r.u64();
+    runner.slice = r.u64();
+    runner.press1 = r.u64();
+    runner.release1 = r.u64();
+    runner.press2 = r.u64();
+    runner.keybyte = r.u64();
+    runner.keyat = r.u64();
+    runner.key_done = r.boolean();
+    let nkeys = r.u32() as usize;
+    if nkeys > CAP_ITEMS { return Err("snapshot key schedule too large"); }
+    runner.keys.clear();
+    for _ in 0..nkeys { runner.keys.push((r.u64(), r.u8())); }
+    runner.n = r.u64();
+    runner.fault = if r.boolean() {
+        let s = r.string();
+        parse_fault(&s)
+    } else {
+        None
+    };
+    runner.irqs = r.u64();
+    runner.irq_pcs = r.vec_u64(8);
+    runner.mbox_drains = r.vec_u64(CAP_ITEMS);
+    runner.steps = r.u64();
+    runner.jumps = r.u64();
+    // Private resume fields: read and discard (see module header).
+    let _ = r.opt_u64();
+    let _ = r.u8();
+    let _ = r.boolean();
+    let _ = r.opt_u64();
+    let _ = r.u32();
+    let _ = r.u8();
+    // JIT caches are NOT serialized: force a rebuild against restored state.
+    #[cfg(not(target_arch = "wasm32"))]
+    { runner.jit = None; runner.jit_boundary = false; }
+    #[cfg(target_arch = "wasm32")]
+    { runner.wasm_jit_reset(); }
+    r.finish()
+}
+
+// ---------------------------------------------------------------------------
+// Top-level API
+// ---------------------------------------------------------------------------
+
+fn section(tag: u32, payload: Vec<u8>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(payload.len() + 8);
+    out.p_u32(tag);
+    out.p_u32(payload.len() as u32);
+    out.p_bytes(&payload);
+    out
+}
+
+/// Serialize the whole VM into a versioned, length-prefixed blob.
+/// Guest RAM is stored sparsely: only non-zero 4 KiB pages are emitted.
+pub fn save(cpu: &Cpu, bus: &Bus, runner: &Runner) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&section(S_CPU, {
+        let mut w = Vec::new(); put_cpu(&mut w, cpu); w
+    }));
+    body.extend_from_slice(&section(S_BUS, {
+        let mut w = Vec::new(); put_bus(&mut w, bus); w
+    }));
+    body.extend_from_slice(&section(S_RAM, {
+        let mut w = Vec::new(); put_ram(&mut w, bus); w
+    }));
+    body.extend_from_slice(&section(S_RUN, {
+        let mut w = Vec::new(); put_runner(&mut w, runner); w
+    }));
+
+    let total = HEADER_LEN + body.len();
+    let mut out = Vec::with_capacity(total);
+    out.p_bytes(MAGIC);
+    out.p_u32(VERSION);
+    out.p_u64(runner.n);
+    out.p_u64(bus.vt_us);
+    out.p_u32(bus.mem.len() as u32);
+    out.p_u64(total as u64);
+    out.p_bytes(&body);
+    out
+}
+
+/// Cheap header peek — no section parsing. Returns
+/// `(guest_insns, vt_us, ram_len)` for a well-formed header.
+pub fn info(bytes: &[u8]) -> Option<(u64, u64, u32)> {
+    if bytes.len() < HEADER_LEN { return None; }
+    if &bytes[0..8] != MAGIC { return None; }
+    let mut r = R::new(&bytes[8..HEADER_LEN]);
+    let version = r.u32();
+    let insns = r.u64();
+    let vt_us = r.u64();
+    let ram_len = r.u32();
+    let total = r.u64();
+    if version != VERSION { return None; }
+    if ram_len == 0 || ram_len as usize > CAP_BYTES { return None; }
+    if total as usize != bytes.len() { return None; }
+    Some((insns, vt_us, ram_len))
+}
+
+/// Restore a blob produced by [`save`]. Rejects wrong magic, bad versions
+/// and truncated or malformed sections cleanly with an `Err`; on error the
+/// supplied state is left partially overwritten (the caller should reload
+/// the guest before continuing, exactly like a failed disk image load).
+pub fn restore(
+    bytes: &[u8],
+    cpu: &mut Cpu,
+    bus: &mut Bus,
+    runner: &mut Runner,
+) -> Result<(), &'static str> {
+    let (_, _, _) = info(bytes).ok_or("bad snapshot header")?;
+    let mut r = R::new(&bytes[HEADER_LEN..]);
+    let mut seen = 0u32;
+    while r.p < r.d.len() && r.err.is_none() {
+        let tag = r.u32();
+        let len = r.u32() as usize;
+        if len > CAP_BYTES { return Err("snapshot section too large"); }
+        let payload = r.take(len).ok_or("truncated snapshot section")?;
+        let mut s = R::new(payload);
+        match tag {
+            S_CPU => { get_cpu(&mut s, cpu); s.finish()?; }
+            S_BUS => { get_bus(&mut s, bus); s.finish()?; }
+            S_RAM => { get_ram(&mut s, bus)?; s.finish()?; }
+            S_RUN => { get_runner(&mut s, runner)?; }
+            _ => { /* unknown tag: ignore (forward compatibility) */ }
+        }
+        seen |= 1u32 << tag.min(31);
+    }
+    r.finish_allow_tail()?;
+    let need = (1u32 << S_CPU) | (1u32 << S_BUS) | (1u32 << S_RAM) | (1u32 << S_RUN);
+    if seen & need != need { return Err("snapshot missing a required section"); }
+    Ok(())
+}

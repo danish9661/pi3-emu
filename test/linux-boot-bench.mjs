@@ -56,7 +56,9 @@ try {
         const w = f.contentWindow, d = w.document;
         const rows = d.querySelector(".xterm-rows");
         return {
-          txt: rows ? rows.innerText.slice(0, 60) : "",
+          // Prompt is at the BOTTOM of the scrollback; the old first-60
+          // slice never contained `~ #` so shellAt was always -1.
+          txt: rows ? rows.innerText.slice(-600) : "",
           phases: d.getElementById("boot-phases")?.innerText || "",
           eff: w.__pi3ThreadsEffective, sab: w.__pi3Sab,
           fbHidden: d.getElementById("boot-fallback")?.hidden,

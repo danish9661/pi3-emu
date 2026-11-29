@@ -2,6 +2,8 @@ import './styles.css';
 // Classic-script JIT glue: must define globalThis.Pi3Jit before the
 // wasm-bindgen core is imported (its js_namespace externs resolve to it).
 import './jit-glue.js';
+// Whole-VM snapshot store (IndexedDB) for <5 s restores of pi-linux.
+import './snapshot.js';
 
 // Pi 3 (BCM2837) emulator demo — pi-cpu core (cpu/, Rust -> wasm) as the
 // only CPU. All device models live inside the core's Bus; the page only
@@ -90,6 +92,7 @@ const hint = document.getElementById('hint');
 const gpioPanel = document.getElementById('gpiopanel');
 const fbCanvas = document.getElementById('fbscreen');
 const cardbar = document.getElementById('cardbar');
+const snapbar = document.getElementById('snapbar');
 const fbCtx = fbCanvas.getContext('2d');
 const gpioLedsEl = document.getElementById('gpio-leds');
 const gpioBtnEl = document.getElementById('gpio-btn');
@@ -151,6 +154,9 @@ async function loadCore() {
   try {
     globalThis.pi3_step_one = mod.pi3_step_one;
     globalThis.pi3_tlb_fill = mod.pi3_tlb_fill;
+    globalThis.jit_flags = mod.jit_flags;
+    globalThis.jit_set_flags = mod.jit_set_flags;
+    globalThis.__pi3FunTable = mod.pi3_fun_table ? mod.pi3_fun_table() : null;
     globalThis.__pi3WasmMemory = mod.wasm_memory();
   } catch (_) { /* JIT stays unavailable; interpreter path unchanged */ }
 }
@@ -436,6 +442,7 @@ async function bootPiLinux() {
   pi = new PiEmu();
   pi.set_slice(SLICE_INSNS);
   pi.set_vt_ips(LINUX_IPS);
+  pi.set_quiet(true); // loglevel=1 in the browser: no multi-MB printk DOM churn
   const entry = pi.load_linux(kernel, dtb, initrd);
   // load_linux() replaces Runner — enable AFTER loading.
   if (WASM_JIT) { try { pi.jit_enable(true); } catch (_) {} }
@@ -940,6 +947,7 @@ async function run() {
   gpioPanel.hidden = true;
   fbCanvas.hidden = true;
   cardbar.hidden = true;
+  snapbar.hidden = true;
   stats = { steps: 0, insns: 0, emuMs: 0, chars: 0, wallStart: performance.now() };
   pwmFedTotal = 0;
   statsEl.textContent = '';
@@ -1118,9 +1126,10 @@ async function run() {
       // updateStats below via updatePiLinuxStatus).
       mode = PI_LINUX_MODE;
       await bootPiLinux();
+      snapbar.hidden = false;
       irqRun(); // keep the kernel executing across frames
       setStatus(
-        `booted — pi-linux on own core — real kernel8.img executing (progress below) — press Reboot to re-run`
+        `booted — pi-linux on own core — real kernel8.img executing (progress below) — Save/Restore VM skips the cold boot`
       );
     } else {
       mode = 'single';
@@ -1225,6 +1234,33 @@ try {
   document.getElementById('resetCard').addEventListener('click', async () => {
     try { await idbCardDel(); } catch (e) { console.log('card reset failed: ' + e); }
     run();
+  });
+} catch (_) {}
+
+// Whole-VM snapshot buttons (pi-linux only). Restore skips the cold boot;
+// the status line labels the session as RESTORED, never as a cold boot.
+try {
+  document.getElementById('saveSnap').addEventListener('click', async () => {
+    try {
+      if (!pi || mode !== PI_LINUX_MODE) { setStatus('run pi-linux first'); return; }
+      const blob = pi.save_snapshot();
+      await globalThis.Pi3Snap.save('pi-linux-shell', blob);
+      setStatus(`saved VM snapshot (${blob.length} bytes) — Restore VM skips the cold boot`);
+    } catch (e) { setStatus('Save VM failed: ' + (e && e.message || e)); }
+  });
+  document.getElementById('loadSnap').addEventListener('click', async () => {
+    try {
+      const blob = await globalThis.Pi3Snap.load('pi-linux-shell');
+      if (!blob) { setStatus('no VM snapshot saved yet'); return; }
+      pi.restore_snapshot(blob);
+      stats.insns = Number(pi.insns());
+      stats.wallStart = performance.now();
+      setStatus('RESTORED VM — cold boot skipped (not a cold boot)');
+    } catch (e) { setStatus('Restore VM failed: ' + (e && e.message || e)); }
+  });
+  document.getElementById('resetSnap').addEventListener('click', async () => {
+    try { await globalThis.Pi3Snap.clear('pi-linux-shell'); } catch (_) {}
+    setStatus('VM snapshot forgotten');
   });
 } catch (_) {}
 run();

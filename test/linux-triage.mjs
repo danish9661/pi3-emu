@@ -40,7 +40,10 @@ console.log(out.trimEnd());
 // so a pin move is expected when one of those lands. Keep the value in
 // git so the next change has to be acknowledged here, not silently
 // accepted. Only enforced for the standard 20M/slice-4096 run.
-const PIN = 'pc=0xffffffc008fadee4 x0=0x4b400 fault=null';
+// Re-pinned M125: the blacklist now uses REAL initcall symbols (the old
+// DT-style names were inert), which changes guest-visible bootargs and
+// therefore the early trajectory (M117). Both slice sizes agree.
+const PIN = 'pc=0xffffffc008b583b4 x0=0xffffff801f580000 fault=null';
 if (budget === '20000000' && (slice === '4096' || slice === undefined)) {
   const line = out.split('\n').find((l) => l.startsWith('triage\tn=')) || '';
   if (line.includes('fault=null') && !line.includes(PIN)) {

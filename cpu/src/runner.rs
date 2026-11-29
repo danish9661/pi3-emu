@@ -83,6 +83,10 @@ pub struct Runner {
     wasm_jit: Option<crate::jit_wasm::JitWasm>,
     #[cfg(target_arch = "wasm32")]
     wasm_jit_on: bool,
+    /// Count of JIT regions entered directly from another JIT region
+    /// (chained calls, no interpreter step between them). Zero-cost off.
+    #[cfg(target_arch = "wasm32")]
+    pub wasm_chain: u32,
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -95,9 +99,71 @@ impl Runner {
     }
     pub fn wasm_jit_reset(&mut self) {
         if let Some(j) = self.wasm_jit.as_mut() { j.reset(); }
+        self.wasm_chain = 0;
     }
     pub fn wasm_jit_stats(&self) -> Vec<u32> {
         self.wasm_jit.as_ref().map(|j| j.stats()).unwrap_or_default()
+    }
+    /// Chained-region calls since the last reset (diagnostic; kept out of
+    /// `wasm_jit_stats()` because `PiEmu::jit_stats()` already truncates to
+    /// the 4 slots documented in wasm.rs).
+    pub fn wasm_chain_count(&self) -> u32 {
+        self.wasm_chain
+    }
+
+    /// Run one compiled region at `pc`, then chain straight into further
+    /// compiled regions while the region's exit pc is itself a region entry.
+    /// This keeps consecutive regions inside one wasm call instead of
+    /// returning to the interpreter (and re-testing the jump predicate)
+    /// between them — the JS<->wasm border is crossed once per region call
+    /// either way, but the top-of-loop scaffolding is skipped.
+    ///
+    /// Returns `(instructions executed, last_call_bailed)`. A bail (None,
+    /// Some(0), Some(n>budget), a hard fault, or `jit_fast_ok() == false`)
+    /// stops the chain; `cpu.pc` is then the instruction the interpreter
+    /// must run. `total` never exceeds `budget` and at most 32 calls are
+    /// made per chunk. The FIRST call deliberately bypasses `has_block`:
+    /// it is the hit-counting/compilation entry point and must keep the
+    /// exact semantics of the old single-shot code.
+    #[cfg(target_arch = "wasm32")]
+    fn wasm_jit_chain(
+        &mut self,
+        bus: &mut Bus,
+        cpu: &mut Cpu,
+        pc: u64,
+        budget: u64,
+    ) -> (u64, bool) {
+        // JitWasm::try_run refuses a budget below MAX_INSNS (64); stop
+        // before it so a near-empty chunk cannot produce a pointless call.
+        const MIN_BUDGET: u64 = 64;
+        const MAX_CHAIN: u32 = 32;
+        let mut cur = pc;
+        let mut total = 0u64;
+        let mut calls = 0u32;
+        let mut bailed = false;
+        while calls < MAX_CHAIN && self.fault.is_none() && budget - total >= MIN_BUDGET {
+            let left = budget - total;
+            let n = match self.wasm_jit.as_mut().unwrap().try_run(bus, cpu, cur, left) {
+                Some(n) if n > 0 && n <= left => n,
+                _ => { bailed = true; break; }
+            };
+            total += n;
+            calls += 1;
+            if calls > 1 {
+                // calls == 1 was entered from the interpreter; only later
+                // regions were entered directly from another region.
+                self.wasm_chain = self.wasm_chain.wrapping_add(1);
+            }
+            self.steps += n;
+            // Only chain into an ALREADY-COMPILED region. A pc that has not
+            // been compiled belongs to the interpreter (it would otherwise
+            // accumulate hits here, changing when regions get compiled).
+            if !self.wasm_jit.as_ref().unwrap().has_block(cpu.pc) {
+                break;
+            }
+            cur = cpu.pc;
+        }
+        (total, bailed)
     }
 }
 
@@ -140,6 +206,8 @@ impl Runner {
             wasm_jit: None,
             #[cfg(target_arch = "wasm32")]
             wasm_jit_on: false,
+            #[cfg(target_arch = "wasm32")]
+            wasm_chain: 0,
         }
     }
 
@@ -221,20 +289,31 @@ impl Runner {
                 // generated block calls pi3_step_one for anything it
                 // cannot execute. `try_run` returns None on any bail so
                 // the interpreter stays authoritative (and off by default).
+                // M125: chain straight into the next compiled region when
+                // the region we just ran exits at another region entry —
+                // no interpreter step (and no jump-predicate re-test)
+                // between consecutive JIT calls. The chain is bounded by
+                // the SAME chunk budget `m` and never crosses a chunk
+                // boundary, so sync_out/sync_in/IRQ actuation stay in the
+                // exact order the M72/native goldens depend on.
                 #[cfg(target_arch = "wasm32")]
                 if self.wasm_jit_on && cpu.pc.wrapping_sub(prev) != 4 {
                     let target = cpu.pc;
                     if target <= prev && self.wasm_jit.is_some() {
                         let left = m - done;
-                        if let Some(n) = self.wasm_jit.as_mut().unwrap()
-                            .try_run(bus, cpu, target, left)
-                        {
-                            if n > 0 && n <= left {
-                                done += n;
-                                self.steps += n;
-                                prev = cpu.pc;
+                        let (n, bailed) = self.wasm_jit_chain(bus, cpu, target, left);
+                        if n > 0 {
+                            done += n;
+                            prev = cpu.pc;
+                            if !bailed {
                                 continue;
                             }
+                            // A chained call bailed (including a hard
+                            // fault, whose generated fallback leaves
+                            // `cpu.pc` at the faulting insn). Fall through
+                            // to `cpu.step` HERE: `continue` would re-run
+                            // the jump predicate at this same pc and call
+                            // the bailing region again forever.
                         }
                     }
                 }

@@ -9,6 +9,7 @@
 // Endianness: little-endian throughout.
 
 pub mod runner;
+pub mod snapshot;
 #[cfg(target_arch = "wasm32")]
 pub mod wasm;
 #[cfg(target_arch = "wasm32")]
@@ -231,6 +232,9 @@ pub struct Bus {
     /// (bare-metal guests keep raw-compare delivery; Linux needs the
     /// local-enable gate).
     pub linux_mode: bool,
+    /// Browser-only quiet boot (loglevel=1) to avoid DOM churn from the
+    /// kernel's multi-MB printk stream. Native triage leaves it false.
+    pub linux_quiet: bool,
     // System-timer model (BCM2837 0x3F003000), mirroring the host facade:
     // compares pulled from the window, match-pending latched with crossed
     // flags, CS writes absorbed as keep-masks (the model's inverted W1C —
@@ -990,6 +994,7 @@ impl Bus {
             pwm_ring: Vec::new(),
             pwm_drained: 0,
             linux_mode: false,
+            linux_quiet: false,
         };
         b
     }
@@ -4210,7 +4215,76 @@ impl Bus {
         self.mem_u32(addr) as u64
     }
 
-    pub fn read(&mut self, mut addr: u64, size: u64) -> Result<u64, Fault> {
+    /// M123: inline the RAM/TLB-hit fast path out of the 800-line dispatcher.
+    /// `Cpu::step` issues one or two of these per guest load; keeping the
+    /// common case small lets it inline instead of calling into a cold
+    /// branch chain. Everything else — page walks, TLB fills, permission
+    /// faults, MMIO, and every trace/watch — delegates to `read_slow`, which
+    /// stays the single authoritative body (unchanged semantics).
+    #[inline(always)]
+    pub fn read(&mut self, addr: u64, size: u64) -> Result<u64, Fault> {
+        if (self.mmu_sctlr & 1) == 0 {
+            // MMU-off identity: same size-specialized gather as the slow
+            // path's head. The MMIOTRACE probe there cannot fire for an
+            // in_ram address, so nothing is skipped by handling it here.
+            if self.in_ram(addr, size) {
+                let a = addr as usize;
+                let m = &self.mem[a..a + size as usize];
+                let v = match size {
+                    1 => m[0] as u64,
+                    2 => u16::from_le_bytes([m[0], m[1]]) as u64,
+                    4 => u32::from_le_bytes([m[0], m[1], m[2], m[3]]) as u64,
+                    _ => u64::from_le_bytes([m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7]]),
+                };
+                return Ok(v);
+            }
+            return self.read_slow(addr, size);
+        }
+        // MMU on: only an EXACT TLB hit to a RAM PA with granted permissions
+        // may bypass the slow path. A device window, a watch/trace/audit, a
+        // miss, a non-RAM PA or a denied access all delegate — the slow path
+        // keeps walk/fill/fault/MMIO semantics authoritative. The tag check
+        // is the same (vpn, hi, gen) triple as translate_ap (no folded gen).
+        if !Self::is_device_win(addr)
+            && !self.wwatch_on
+            && !self.mmio_census
+            && !self.tlb_audit
+            // The slow head's MMIOTRACE probe tests in_ram on the *VA*; for
+            // a high-half kernel VA that is false, so it would fire here.
+            && !flag("PI3_MMIOTRACE")
+        {
+            let va = addr;
+            let hi = (va >> 55) & 1;
+            let vpn = va >> 12;
+            let slot = (vpn & 255) as usize;
+            let tag = vpn ^ (hi << 56);
+            let gen = self.tlb_gen;
+            if self.tlb_tag[slot] == tag && self.tlb_tgen[slot] == gen {
+                // Exact formula from translate_ap's TLB-hit arm.
+                let pa = (self.tlb_pa[slot] & !0xfff) | (va & 0xfff);
+                let ap = self.tlb_ap[slot];
+                if self.in_ram(pa, size) && !self.perm_denied(va, false, ap) {
+                    let a = pa as usize;
+                    let m = &self.mem[a..a + size as usize];
+                    let v = match size {
+                        1 => m[0] as u64,
+                        2 => u16::from_le_bytes([m[0], m[1]]) as u64,
+                        4 => u32::from_le_bytes([m[0], m[1], m[2], m[3]]) as u64,
+                        _ => u64::from_le_bytes([m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7]]),
+                    };
+                    return Ok(v);
+                }
+            }
+        }
+        self.read_slow(addr, size)
+    }
+
+    /// Authoritative read dispatcher (page walks, TLB fills, permissions,
+    /// MMIO windows, unmapped faults, trace probes). Kept out of line so the
+    /// inline wrapper above only carries the common RAM case.
+    #[cold]
+    #[inline(never)]
+    fn read_slow(&mut self, mut addr: u64, size: u64) -> Result<u64, Fault> {
         if flag("PI3_MMIOTRACE")
             && size == 4
             && addr != self.mio_last
@@ -5018,7 +5092,76 @@ impl Bus {
         Err(Fault::UnmappedData(addr))
     }
 
-    pub fn write(&mut self, mut addr: u64, size: u64, val: u64) -> Result<(), Fault> {
+    /// M123: inline twin of `read` for stores. The slow path arms/logs the
+    /// PA write-watch BEFORE scattering, and the MMU-on path logs the VA
+    /// watch before translating, so any armed (or lazily armed) watch must
+    /// delegate — the fast path only scatters when it is provably
+    /// equivalent. Device windows keep their priority by delegating too.
+    #[inline(always)]
+    pub fn write(&mut self, addr: u64, size: u64, val: u64) -> Result<(), Fault> {
+        if (self.mmu_sctlr & 1) == 0 {
+            // pawatch_range() is the same OnceLock lookup the slow head
+            // does when unarmed; if a PI3_PAWATCH is configured we let the
+            // slow path arm it and log the very first store.
+            if self.in_ram(addr, size)
+                && !self.wwatch_on
+                && pawatch_range() == (0, 0)
+                && !self.mmio_census
+                && !self.tlb_audit
+            {
+                let a = addr as usize;
+                let m = &mut self.mem[a..a + size as usize];
+                match size {
+                    1 => m[0] = val as u8,
+                    2 => m.copy_from_slice(&(val as u16).to_le_bytes()),
+                    4 => m.copy_from_slice(&(val as u32).to_le_bytes()),
+                    _ => m[..8].copy_from_slice(&val.to_le_bytes()),
+                };
+                return Ok(());
+            }
+            return self.write_slow(addr, size, val);
+        }
+        if !Self::is_device_win(addr)
+            && !self.wwatch_on
+            && pawatch_range() == (0, 0)
+            && !self.mmio_census
+            && !self.tlb_audit
+            && !flag("PI3_VAWATCH")
+        {
+            let va = addr;
+            let hi = (va >> 55) & 1;
+            let vpn = va >> 12;
+            let slot = (vpn & 255) as usize;
+            let tag = vpn ^ (hi << 56);
+            let gen = self.tlb_gen;
+            if self.tlb_tag[slot] == tag && self.tlb_tgen[slot] == gen {
+                // Exact formula from translate_ap's TLB-hit arm.
+                let pa = (self.tlb_pa[slot] & !0xfff) | (va & 0xfff);
+                let ap = self.tlb_ap[slot];
+                if self.in_ram(pa, size) && !self.perm_denied(va, true, ap) {
+                    // No watch can be armed here (gated above), so the
+                    // watch-before-scatter order of the slow path is moot.
+                    let a = pa as usize;
+                    let m = &mut self.mem[a..a + size as usize];
+                    match size {
+                        1 => m[0] = val as u8,
+                        2 => m.copy_from_slice(&(val as u16).to_le_bytes()),
+                        4 => m.copy_from_slice(&(val as u32).to_le_bytes()),
+                        _ => m[..8].copy_from_slice(&val.to_le_bytes()),
+                    };
+                    return Ok(());
+                }
+            }
+        }
+        self.write_slow(addr, size, val)
+    }
+
+    /// Authoritative write dispatcher (page walks, TLB fills, permissions,
+    /// PA/VA watches, MMIO windows, unmapped faults). Kept out of line so
+    /// the inline wrapper above only carries the common RAM case.
+    #[cold]
+    #[inline(never)]
+    fn write_slow(&mut self, mut addr: u64, size: u64, val: u64) -> Result<(), Fault> {
         // M58 hot-path: same MMU-off fast path as read().
         if (self.mmu_sctlr & 1) == 0 {
             if self.in_ram(addr, size) {
@@ -12057,7 +12200,21 @@ fn patch_dtb_chosen(bus: &mut Bus, initrd_len: u64) {
     // for lack of SDHCI/DMA block). So root STAYS mmcblk0 (oracle
     // cmdline) and the real work is the SDHCI/DMA block path toward
     // a genuine root mount — NOT ramdisk shortcuts.
-    let bootargs = b"earlycon=pl011,0x3f201000 console=ttyAMA0,115200 lpj=7000000 nokaslr mitigations=off nowatchdog nosoftlockup audit=0 cgroup_disable=memory ipv6.disable=1 cryptomgr.notests loglevel=8 maxcpus=1 root=/dev/mmcblk0 rootfstype=ext4 rootwait initcall_blacklist=bcm2835_pm_driver_init,bcm2835_cpufreq_init,bcm2835_wdt_init,leds-gpio,thermal,gpio-fan,pwm-fan,dwc2,xhci-hcd,smsc95xx,usb_ernet,rndis_host,cdc_ether,usb-storage,sdhci-iproc,i2c-bcm2835,spi-bcm2835,bcm2835-rng,brcmstb_thermal,snd_bcm2835,vchiq,snd_pcm,snd_timer,snd,soundcore,joydev,rfkill,bcm2835_v4l2,cfg80211,rfkill_gpio\0";
+    const BOOTARGS: &[u8] = b"earlycon=pl011,0x3f201000 console=ttyAMA0,115200 lpj=7000000 nokaslr mitigations=off nowatchdog nosoftlockup audit=0 cgroup_disable=memory ipv6.disable=1 cryptomgr.notests loglevel=8 maxcpus=1 root=/dev/mmcblk0 rootfstype=ext4 rootwait initcall_blacklist=bcm2835_thermal_driver_init,bcm2835_rng_driver_init,raspberrypi_cpufreq_driver_init,bcm2835_wdt_driver_init,leds_gpio_driver_init,bcm2835_pm_driver_init,bcm2835_cpufreq_init,bcm2835_wdt_init,leds-gpio,thermal,bcm2835_thermal,gpio-fan,pwm-fan,dwc2,xhci-hcd,smsc95xx,usb_ernet,rndis_host,cdc_ether,usb-storage,sdhci-iproc,i2c-bcm2835,spi-bcm2835,bcm2835-rng,brcmstb_thermal,snd_bcm2835,vchiq,snd_pcm,snd_timer,snd,soundcore,joydev,rfkill,bcm2835_v4l2,cfg80211,rfkill_gpio\0";
+    // Browser-only quiet boot: suppress the ~2 MB of KERN_INFO printk
+    // traffic that the page appends to #term every frame. Native triage
+    // keeps loglevel=8 so its markers/diagnostics are unchanged.
+    let quiet_args;
+    let bootargs: &[u8] = if bus.linux_quiet {
+        let mut v = BOOTARGS.to_vec();
+        if let Some(p) = v.windows(10).position(|w| w == b"loglevel=8") {
+            v[p + 9] = b'1';
+        }
+        quiet_args = v;
+        &quiet_args
+    } else {
+        BOOTARGS
+    };
     // M60 memory@0 FIX (console-proven: the stock DTB's memory@0 reg is
     // all-ZERO — qemu fills real RAM size via -m 512M; without it the
     // kernel sees 0 bytes, CMA fails, panic at

@@ -27,6 +27,7 @@ pub fn wasm_memory() -> JsValue {
 /// 0 = continue in block, 1 = leave block, 2 = hard fault (runner re-runs
 /// it in the interpreter so first-fault semantics are unchanged).
 #[wasm_bindgen]
+#[inline(never)]
 pub fn pi3_step_one(_cpu_ptr: i32, _bus_ptr: i32, expect_pc: i64) -> i32 {
     unsafe {
         if CUR_CPU.is_null() || CUR_BUS.is_null() { return 1; }
@@ -40,8 +41,66 @@ pub fn pi3_step_one(_cpu_ptr: i32, _bus_ptr: i32, expect_pc: i64) -> i32 {
     }
 }
 
+/// NZCV bits (N=1,Z=2,C=4,V=8) read from Cpu's bool fields, for the
+/// wasm JIT's native flag computations.
+#[wasm_bindgen]
+pub fn jit_flags(cpu_ptr: i32) -> i32 {
+    unsafe {
+        if cpu_ptr == 0 { return 0; }
+        let c = &*(cpu_ptr as *const Cpu);
+        (c.n as i32) | ((c.z as i32) << 1) | ((c.c as i32) << 2) | ((c.v as i32) << 3)
+    }
+}
+
+/// Write NZCV bits back to Cpu's bool fields (same encoding as jit_flags).
+#[wasm_bindgen]
+pub fn jit_set_flags(cpu_ptr: i32, f: i32) {
+    unsafe {
+        if cpu_ptr == 0 { return; }
+        let c = &mut *(cpu_ptr as *mut Cpu);
+        c.n = f & 1 != 0;
+        c.z = f & 2 != 0;
+        c.c = f & 4 != 0;
+        c.v = f & 8 != 0;
+    }
+}
+
+/// RAW wasm host helpers for generated blocks. Unlike the wasm-bindgen
+/// wrappers above, these are plain wasm exports (no JS shim), so a
+/// generated module can reach them through the exported funcref table
+/// with `call_indirect` — a wasm->wasm call, not a JS callback.
+#[no_mangle]
+pub extern "C" fn pi3_step_raw(cpu_ptr: i32, bus_ptr: i32, expect_pc: i64) -> i32 {
+    unsafe {
+        if cpu_ptr == 0 || bus_ptr == 0 { return 1; }
+        let cpu = &mut *(cpu_ptr as *mut Cpu);
+        let bus = &mut *(bus_ptr as *mut Bus);
+        match cpu.step(bus) {
+            Ok(()) => if cpu.pc == expect_pc as u64 { 0 } else { 1 },
+            Err(Fault::DataAbort(_)) | Err(Fault::El0Trap(_)) => 1,
+            Err(_) => 2,
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn pi3_fill_raw(bus_ptr: i32, va: i64) -> i32 {
+    unsafe {
+        if bus_ptr == 0 { return 0; }
+        (&mut *(bus_ptr as *mut Bus)).jit_tlb_fill(va as u64)
+    }
+}
+
+/// Table indices of the raw helpers (function pointers are table indices
+/// on wasm32), for the JIT emitter to bake into call_indirect.
+#[wasm_bindgen]
+pub fn jit_raw_indices() -> Vec<u32> {
+    vec![pi3_step_raw as usize as u32, pi3_fill_raw as usize as u32]
+}
+
 /// Inline uTLB refill for generated loads/stores (authoritative walker).
 #[wasm_bindgen]
+#[inline(never)]
 pub fn pi3_tlb_fill(_bus_ptr: i32, va: i64) -> i32 {
     unsafe {
         if CUR_BUS.is_null() { return 0; }
@@ -119,6 +178,12 @@ impl PiEmu {
         self.bus.vt_ips = ips as u64;
     }
 
+    /// Browser-only: boot the real kernel with loglevel=1 (no KERN_INFO
+    /// flood into #term) to cut DOM churn. Must be called before load_linux.
+    pub fn set_quiet(&mut self, on: bool) {
+        self.bus.linux_quiet = on;
+    }
+
     /// Advance the wall clock by `us` microseconds (the UI calls this
     /// per slice from performance.now()). Applies only in wall-clock
     /// mode (vt_ips == 0); virtual-time mode advances per instruction
@@ -138,6 +203,21 @@ impl PiEmu {
         }
         let target = self.runner.n.saturating_add(n as u64);
         self.runner.run_to(&mut self.cpu, &mut self.bus, target) as u32
+    }
+
+    /// Whole-VM snapshot (CPU + Bus + sparse RAM + Runner). Restoring
+    /// skips the billions of cold-boot guest instructions.
+    pub fn save_snapshot(&self) -> Vec<u8> {
+        crate::snapshot::save(&self.cpu, &self.bus, &self.runner)
+    }
+
+    pub fn restore_snapshot(&mut self, bytes: &[u8]) -> Result<(), JsValue> {
+        crate::snapshot::restore(bytes, &mut self.cpu, &mut self.bus, &mut self.runner)
+            .map_err(|e| JsValue::from_str(e))
+    }
+
+    pub fn snapshot_info(&self, bytes: &[u8]) -> Option<Vec<u32>> {
+        crate::snapshot::info(bytes).map(|(n, us, ram)| vec![n as u32, us as u32, ram])
     }
 
     /// wasm JIT (experimental, off by default). `?wasmjit=0` keeps the

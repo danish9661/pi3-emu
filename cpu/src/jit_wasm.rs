@@ -5,8 +5,9 @@
 //! stay in the same 4K guest page become wasm `br` instructions between the
 //! blocks, so one call to the export executes many guest instructions instead
 //! of returning to JS at every loop back-edge. Anything outside the emittable
-//! integer subset calls `env.pi3_step_one`; a TLB miss calls
-//! `env.pi3_tlb_fill` and retries the direct RAM access.
+//! subset calls `env.pi3_step_one`. GPR LDR/STR and X-pair LDP/STP go through
+//! the inline 128-entry uTLB (misses call `env.pi3_tlb_fill`, the authoritative
+//! walker); device / guarded / non-RAM accesses fall back to the interpreter.
 //!
 //! Export ABI (`f`):
 //!   f(cpu:i32, bus:i32, ram:i32, utlb:i32, budget:i32) -> i32
@@ -17,10 +18,15 @@
 //! The byte emitter / `assemble()` technique is adapted from
 //! `danish9661/sbc-emu`, `arm-a64/src/jit_wasm.rs` (BSD-3-Clause).
 //!
-//! Imported helpers (supplied by `src/jit-glue.js` from `globalThis`):
+//! Imported helpers are JS WRAPPERS published on `globalThis` by
+//! `src/main.js` and passed into `new WebAssembly.Instance` by
+//! `src/jit-glue.js` (NOT raw wasm exports / `call_indirect` — that path
+//! was tried and corrupted the guest PC):
 //!   pi3_step_one(cpu:i32, bus:i32, expect_pc:i64) -> i32
 //!       0 = continue, 1 = left block (pc set by interpreter), 2 = fault
 //!   pi3_tlb_fill(bus:i32, va:i64) -> i32   1 = uTLB filled, 0 = not RAM
+//!   jit_flags(cpu:i32) -> i32              NZCV snapshot (N|Z<<1|C<<2|V<<3)
+//!   jit_set_flags(cpu:i32, f:i32) -> ()    publish that snapshot back
 #![cfg(target_arch = "wasm32")]
 
 use wasm_bindgen::prelude::*;
@@ -52,10 +58,15 @@ const MAX_BLOCKS: usize = 8;
 const HITS: u32 = 32;
 
 // Import function indices (memory imports do not occupy the function index space).
+// Import ORDER is load-bearing: step, fill, flags, set_flags (see `assemble`).
 const STEP_FN: u32 = 0;
 const FILL_FN: u32 = 1;
+const FLAG_FN: u32 = 2;      // env.jit_flags(cpu:i32) -> i32   (type 3)
+const SETFLAG_FN: u32 = 3;   // env.jit_set_flags(cpu:i32, f:i32) -> () (type 4)
+/// The region function is function index 4 (four imported functions precede it).
+const REGION_FN: u32 = 4;
 
-// Locals: 0..4 params; then 7 x i64 (5..11) and 5 x i32 (12..16).
+// Locals: 0..4 params; then 7 x i64 (5..11) and 6 x i32 (12..17).
 // wasm locals are contiguous per type group — indices MUST match that order.
 const L_CPU: u32 = 0;
 const L_BUS: u32 = 1;
@@ -64,7 +75,7 @@ const L_UTLB: u32 = 3;
 const L_BUDGET: u32 = 4; // i32 param: remaining guest instruction budget
 const L_A: u32 = 5; // i64
 const L_B: u32 = 6; // i64
-const L_R: u32 = 7; // i64 (store scratch / loaded value)
+const L_R: u32 = 7; // i64 (store scratch / result / loaded value)
 const L_VA: u32 = 8; // i64
 const L_TAG: u32 = 9; // i64
 const L_DELTA: u32 = 10; // i64
@@ -74,6 +85,14 @@ const L_CNT: u32 = 13; // i32 (executed instructions)
 const L_ENT: u32 = 14; // i32 (uTLB entry address)
 const L_HOST: u32 = 15; // i32 (host address in linear memory)
 const L_NOCROSS: u32 = 16; // i32 (no page crossing)
+/// Cached NZCV (N=1, Z=2, C=4, V=8) for native flag consumers. Always
+/// refreshed from the Cpu via `jit_flags` before use — a fallback step can
+/// change the flags without the emitter noticing.
+const L_FLAGS: u32 = 17; // i32
+/// Low 32 bits of the Bus uTLB generation at region entry / last fill. A
+/// guest regime change (TLBI) bumps it; an inline access must not use a
+/// stale tag/delta entry from before the change.
+const L_UGEN: u32 = 18; // i32
 
 fn bits(x: u32, hi: u32, lo: u32) -> u32 {
     (x >> lo) & ((1u32 << (hi - lo + 1)) - 1)
@@ -111,8 +130,8 @@ fn sleb(out: &mut Vec<u8>, mut v: i64) {
 }
 
 /// The wasm body emitter. Register file offsets come from `offset_of!`; the
-/// private n/z/c/v flags are never touched — flag-reading instructions go
-/// through `pi3_step_one` instead.
+/// private n/z/c/v flags are read/written through the `jit_flags` /
+/// `jit_set_flags` imports published by `cpu/src/wasm.rs` (M124).
 struct W {
     c: Vec<u8>,
     off_x: u32,
@@ -165,6 +184,15 @@ impl W {
         self.op(0x04);
         self.op(0x40);
     }
+    /// `if (result i64)` — used for CSEL-family conditional selects, whose
+    /// two arms each leave one i64 on the stack for `set_reg`.
+    fn if_i64(&mut self) {
+        self.op(0x04);
+        self.op(0x7e);
+    }
+    fn else_(&mut self) {
+        self.op(0x05);
+    }
     fn end(&mut self) {
         self.op(0x0b);
     }
@@ -216,14 +244,17 @@ impl W {
     }
     /// Rn/Rd=31 as SP: the interpreter banks SP by `cur_el` (M98).
     fn get_sp(&mut self) {
-        // if cur_el == 0 -> sp_el0 else sp
+        // if cur_el == 0 -> sp_el0 else sp. This is a VALUE-producing `if`
+        // (both arms leave the banked SP as i64): a void `if` with a live
+        // i64 at `else`/`end` is INVALID wasm ("expected 0 elements on the
+        // stack for fallthru, found 1") — V8 rejects the whole module and
+        // every region containing an SP read silently bails.
         self.lget(L_CPU);
         self.op(0x2d);
         uleb(&mut self.c, 0);
         uleb(&mut self.c, self.off_cur_el as u64); // i32.load8_u
         self.op(0x45); // i32.eqz
-        self.op(0x04);
-        self.op(0x40);
+        self.if_i64();
         self.load64(self.off_sp_el0);
         self.op(0x05);
         self.load64(self.off_sp);
@@ -307,9 +338,13 @@ impl W {
     }
     /// Direct RAM access after a uTLB hit: host = ram + delta + va (i32 wrap).
     fn fast_mem(&mut self, size: u32, load: bool, rt: u32) {
+        // Host Bus layout (cpu/src/lib.rs): gen @+0, then 128 tags @+8..+1032,
+        // then 128 deltas @+1032..+2056. ENT points at tag[slot] (+8+8*slot),
+        // so its matching delta is ENT+1024 — NOT ENT+8 (the old interleaved
+        // [tag,delta] assumption read another slot's TAG as a delta).
         self.lget(L_ENT);
-        self.i32c(8);
-        self.op(0x6a); // entry delta at +16+16*i = ENT+8
+        self.i32c(1024);
+        self.op(0x6a); // matching delta = ENT + 1024
         self.op(0x29);
         uleb(&mut self.c, 3);
         uleb(&mut self.c, 0);
@@ -350,6 +385,149 @@ impl W {
             }
             uleb(&mut self.c, 0);
         }
+    }
+
+    /// Load the current uTLB generation into L_UGEN (i32 low half).
+    fn refresh_ugen(&mut self) {
+        self.lget(L_UTLB);
+        self.op(0x29); // i64.load
+        uleb(&mut self.c, 3);
+        uleb(&mut self.c, 0);
+        self.op(0xa7); // i32.wrap_i64
+        self.lset(L_UGEN);
+    }
+    /// Leave `gen still matches L_UGEN` on the stack, to be ANDed into a
+    /// fast-path condition. A regime change takes the miss path, whose
+    /// pi3_tlb_fill both re-walks and refreshes L_UGEN.
+    fn ugen_ok(&mut self) {
+        self.lget(L_UTLB);
+        self.op(0x29); // i64.load
+        uleb(&mut self.c, 3);
+        uleb(&mut self.c, 0);
+        self.op(0xa7); // i32.wrap_i64
+        self.lget(L_UGEN);
+        self.op(0x46); // i32.eq
+    }
+
+    // ------------------------------------------------------------ NZCV helpers
+    /// Refresh L_FLAGS from the Cpu. Never cache across a `fallback`: an
+    /// interpreted instruction may write NZCV without the emitter knowing.
+    fn read_flags(&mut self) {
+        self.lget(L_CPU);
+        self.op(0x10); // call
+        uleb(&mut self.c, FLAG_FN as u64);
+        self.lset(L_FLAGS);
+    }
+    /// Publish L_FLAGS to the Cpu so fallbacks / region exit see our flags.
+    fn flush_flags(&mut self) {
+        self.lget(L_CPU);
+        self.lget(L_FLAGS);
+        self.op(0x10); // call
+        uleb(&mut self.c, SETFLAG_FN as u64);
+    }
+    /// Push flag bit `k` as an i32 (0/1): N=0, Z=1, C=2, V=3.
+    fn flag_bit(&mut self, k: i32) {
+        self.lget(L_FLAGS);
+        self.i32c(k);
+        self.op(0x76); // i32.shr_u
+        self.i32c(1);
+        self.op(0x71); // i32.and
+    }
+    /// Leave `cond_holds(cond)` on the stack, mirroring `Cpu::cond_holds`
+    /// exactly (including cond 15 behaving as AL).
+    fn cond(&mut self, c: u32) {
+        match c {
+            0x0 => self.flag_bit(1),                             // EQ: Z
+            0x1 => { self.flag_bit(1); self.op(0x45); },          // NE: !Z
+            0x2 => self.flag_bit(2),                             // CS: C
+            0x3 => { self.flag_bit(2); self.op(0x45); },          // CC: !C
+            0x4 => self.flag_bit(0),                             // MI: N
+            0x5 => { self.flag_bit(0); self.op(0x45); },          // PL: !N
+            0x6 => self.flag_bit(3),                             // VS: V
+            0x7 => { self.flag_bit(3); self.op(0x45); },          // VC: !V
+            0x8 => {                                             // HI: C && !Z
+                self.flag_bit(2);
+                self.flag_bit(1); self.op(0x45);
+                self.op(0x71);
+            }
+            0x9 => {                                             // LS: !C || Z
+                self.flag_bit(2); self.op(0x45);
+                self.flag_bit(1);
+                self.op(0x72);
+            }
+            0xa => {                                             // GE: N == V
+                self.flag_bit(0); self.flag_bit(3); self.op(0x46);
+            }
+            0xb => {                                             // LT: N != V
+                self.flag_bit(0); self.flag_bit(3); self.op(0x47);
+            }
+            0xc => {                                             // GT: !Z && N == V
+                self.flag_bit(1); self.op(0x45);
+                self.flag_bit(0); self.flag_bit(3); self.op(0x46);
+                self.op(0x71);
+            }
+            0xd => {                                             // LE: Z || N != V
+                self.flag_bit(1);
+                self.flag_bit(0); self.flag_bit(3); self.op(0x47);
+                self.op(0x72);
+            }
+            _ => self.i32c(1),                                   // AL/NV
+        }
+    }
+    /// Compute NZCV for an ADD/SUB from L_A (a), L_B (b), L_R (result), then
+    /// publish it. Bit-exact with `Cpu::add_with_carry` (which SUB calls as
+    /// `a + !b + 1`): C is unsigned carry-out, V is signed operand/result
+    /// sign disagreement. Operands must already be masked for W forms.
+    fn nzcv_addsub(&mut self, sf: bool, sub: bool) {
+        let top = if sf { 63i64 } else { 31i64 };
+        // W forms: the i64 add/sub can carry/borrow past bit 31. The flags
+        // and the stored result must use the 32-bit truncation (e.g.
+        // 0xfffff001 + 0xfff == 0x1_0000_0000 as i64, but Z=1/C=1 in W).
+        if !sf {
+            self.lget(L_R);
+            self.mask32();
+            self.lset(L_R);
+        }
+        // N = result MSB.
+        self.lget(L_R); self.i64c(top); self.op(0x88); // shr_u
+        self.i64c(1); self.op(0x83);                   // and
+        // Z = (result == 0) << 1.
+        self.lget(L_R); self.i64c(0); self.op(0x51);   // i64.eq -> i32
+        self.op(0xad);                                 // i64.extend_i32_u
+        self.i64c(1); self.op(0x86); self.op(0x84);    // shl, i64.or
+        // C = (r < a) for ADD, (a >= b) for SUB, << 2.
+        if sub {
+            self.lget(L_A); self.lget(L_B); self.op(0x5a); // i64.ge_u
+        } else {
+            self.lget(L_R); self.lget(L_A); self.op(0x54); // i64.lt_u
+        }
+        self.op(0xad);
+        self.i64c(2); self.op(0x86); self.op(0x84);
+        // V = sign overlap: ADD (a^r)&(b^r), SUB (a^b)&(a^r), << 3.
+        if sub {
+            self.lget(L_A); self.lget(L_B); self.op(0x85); // xor
+            self.lget(L_A); self.lget(L_R); self.op(0x85);
+        } else {
+            self.lget(L_A); self.lget(L_R); self.op(0x85);
+            self.lget(L_B); self.lget(L_R); self.op(0x85);
+        }
+        self.op(0x83);                                 // i64.and
+        self.i64c(top); self.op(0x88);
+        self.i64c(1); self.op(0x83);
+        self.i64c(3); self.op(0x86); self.op(0x84);
+        self.op(0xa7);                                 // i32.wrap_i64
+        self.lset(L_FLAGS);
+        self.flush_flags();
+    }
+
+    // ------------------------------------------------------- pair-memory helpers
+    /// Two 8-byte RAM accesses at L_VA and L_VA+8 (same page guaranteed by
+    /// the caller's 16-byte no-cross probe). L_ENT must hold the uTLB entry.
+    fn fast_pair_mem(&mut self, load: bool, rt: u32, rt2: u32) {
+        self.fast_mem(8, load, rt);
+        self.lget(L_VA); self.i64c(8); self.op(0x7c); // i64.add
+        self.lset(L_VA);
+        self.fast_mem(8, load, rt2);
     }
 }
 
@@ -533,12 +711,15 @@ fn emit_insn(w: &mut W, i: u32, pc: u64, loop_depth: u32) -> bool {
         w.bump();
         return false;
     }
-    // ADD/SUB immediate: bits[28:24]=10001 (mask verified). S=1 (flags) falls
-    // back. Rn/Rd=31 are SP (the interpreter uses rsp/wsp, banked by cur_el).
-    if (i & 0x1f00_0000) == 0x1100_0000 && !bit(i, 29) {
+    // ADD/SUB immediate: bits[28:24]=10001 (assembler truth: adds 0xb1001c20,
+    // subs 0xf1400420, cmp 0xf1001c3f). With S=1 flags are computed natively
+    // and published; Rn=31 then reads XZR (CMP/CMN aliases, b_dataimm) and
+    // Rd=31 discards. With S=0 Rn/Rd=31 are SP (banked by cur_el).
+    if (i & 0x1f00_0000) == 0x1100_0000 {
         let sub = bit(i, 30);
+        let setf = bit(i, 29);
         let imm = (bits(i, 21, 10) as u64) << if bit(i, 22) { 12 } else { 0 };
-        if rn == 31 {
+        if rn == 31 && !setf {
             w.get_sp();
         } else {
             w.get_reg(rn);
@@ -548,33 +729,53 @@ fn emit_insn(w: &mut W, i: u32, pc: u64, loop_depth: u32) -> bool {
         }
         w.lset(L_A);
         w.i64c(imm as i64);
+        if !sf {
+            w.mask32();
+        }
         w.lset(L_B);
         w.lget(L_A);
         w.lget(L_B);
         w.op(if sub { 0x7d } else { 0x7c }); // i64.sub / i64.add
-        if rd == 31 {
-            if !sf {
-                w.mask32();
+        w.lset(L_R);
+        if setf {
+            w.nzcv_addsub(sf, sub);
+            if rd != 31 {
+                w.lget(L_R);
+                w.set_reg(rd, sf);
             }
-            w.set_sp();
         } else {
-            w.set_reg(rd, sf);
+            w.lget(L_R);
+            if rd == 31 {
+                if !sf {
+                    w.mask32();
+                }
+                w.set_sp();
+            } else {
+                w.set_reg(rd, sf);
+            }
         }
         w.bump();
         return false;
     }
     // ADD/SUB shifted register: bits[28:24]=01011, bit21=0 (assembler truth:
     // `add x0,sp,x2` is the EXTENDED form, bit21=1, and falls back here).
-    // Rn/Rd=31 fall back too (the interpreter's NEG quirk writes SP for Rd=31).
-    if (i & 0x1f00_0000) == 0x0b00_0000 && !bit(i, 21) && !bit(i, 29) && rn != 31 && rd != 31 {
+    // With S=1 we compute/publish NZCV natively; Rn=31 reads SP for ADD and
+    // XZR for SUB (the interpreter's NEG quirk), Rd=31 discards (CMP/CMN).
+    // Without S, Rn/Rd=31 keep falling back (NEG writes SP for Rd=31).
+    if (i & 0x1f00_0000) == 0x0b00_0000 && !bit(i, 21) && !bit(i, 29) {
         let sub = bit(i, 30);
+        let setf = bit(i, 29);
         let ty = bits(i, 23, 22);
         let amt = bits(i, 15, 10);
-        if ty == 3 || (!sf && amt >= 32) {
+        if ty == 3 || (!sf && amt >= 32) || (!setf && (rn == 31 || rd == 31)) {
             w.fallback(pc, loop_depth);
             return false;
         }
-        w.get_reg(rn);
+        if rn == 31 && (!sub || !setf) {
+            w.get_sp();
+        } else {
+            w.get_reg(rn);
+        }
         if !sf {
             w.mask32();
         }
@@ -617,7 +818,17 @@ fn emit_insn(w: &mut W, i: u32, pc: u64, loop_depth: u32) -> bool {
         w.lget(L_A);
         w.lget(L_B);
         w.op(if sub { 0x7d } else { 0x7c });
-        w.set_reg(rd, sf);
+        w.lset(L_R);
+        if setf {
+            w.nzcv_addsub(sf, sub);
+            if rd != 31 {
+                w.lget(L_R);
+                w.set_reg(rd, sf);
+            }
+        } else {
+            w.lget(L_R);
+            w.set_reg(rd, sf);
+        }
         w.bump();
         return false;
     }
@@ -661,9 +872,20 @@ fn emit_insn(w: &mut W, i: u32, pc: u64, loop_depth: u32) -> bool {
         w.bump();
         return false;
     }
-    // LDR/STR unsigned offset, integer, X/W only: bits[29:27]=111, bit26=0,
-    // bit25=1, bit24=1 (mask verified). size 2=W(4B), 3=X(8B); opc 0=STR,
-    // 1=LDR. Rn/Rt=31 fall back (SP/zero-register corner cases).
+    // LDR/STR unsigned-offset, 32/64-bit GPR forms, through the inline uTLB.
+    // Three bugs made an earlier version corrupt guest RAM (reproduced by
+    // execution, pc 0x10bbb8 / x0 0x100134200 / UnmappedData(0x10013420e)
+    // in firmware; all fixed and pinned by the full differential):
+    //   1. uTLB layout: the host stores 128 tags then 128 deltas (gen @+0),
+    //      so ENT (+8+8*slot) is a TAG and its delta is ENT+1024 — the old
+    //      +8 assumed interleaved [tag,delta] entries and read another
+    //      slot's tag as a delta.
+    //   2. fast_mem's `size` must be a BYTE count (4/8): callers pass
+    //      `1u32 << size_field`, not the encoded size field (2/3), or
+    //      64-bit LDR/STR silently become 4-byte accesses.
+    //   3. (LDP/STP below) imm7 is SIGNED.
+    // Misses call pi3_tlb_fill (the authoritative translate_ap); guarded /
+    // device / non-RAM pages are still handled by `w.fallback()`.
     if (i & 0x3b00_0000) == 0x3900_0000 && !bit(i, 26) {
         let size = bits(i, 31, 30);
         let opc = bits(i, 23, 22);
@@ -691,16 +913,16 @@ fn emit_insn(w: &mut W, i: u32, pc: u64, loop_depth: u32) -> bool {
             w.lget(L_TAG);
             w.op(0x85); // i64.xor
             w.lset(L_TAG);
-            // ENT = utlb + 8 + 16*((va>>12) & 127).
+            // ENT = utlb + 8 + 8*((va>>12) & 127): tags are a flat array.
             w.lget(L_UTLB);
             w.lget(L_TAG);
             w.op(0xa7); // i32.wrap_i64 (low 12 bits are already zero)
             w.i32c(127);
             w.op(0x71); // i32.and
-            w.i32c(4);
-            w.op(0x74); // i32.shl (x16)
+            w.i32c(3);
+            w.op(0x74); // i32.shl (x8)
             w.i32c(8);
-            w.op(0x6a); // i32.add
+            w.op(0x6a); // i32.add (tags start at +8, after the gen word)
             w.op(0x6a); // utlb + ent
             w.lset(L_ENT);
             // no page crossing: (va & 0xfff) + size - 1 <= 0xfff.
@@ -721,9 +943,11 @@ fn emit_insn(w: &mut W, i: u32, pc: u64, loop_depth: u32) -> bool {
             w.op(0x51); // i64.eq
             w.lget(L_NOCROSS);
             w.op(0x71); // i32.and
+            w.ugen_ok();
+            w.op(0x71); // i32.and (tag match && no cross && generation live)
             w.op(0x04);
             w.op(0x40);
-            w.fast_mem(size as u32, opc == 1, rd);
+            w.fast_mem(1u32 << size, opc == 1, rd); // byte count (4/8), not the encoded size field (2/3)
             w.bump();
             w.op(0x05);
             // miss: ask the host to fill, then retry the direct access.
@@ -732,6 +956,7 @@ fn emit_insn(w: &mut W, i: u32, pc: u64, loop_depth: u32) -> bool {
             w.op(0x10);
             uleb(&mut w.c, FILL_FN as u64);
             w.lset(L_ST);
+            w.refresh_ugen(); // pi3_tlb_fill may have published a new regime
             w.lget(L_ST);
             w.op(0x45);
             w.op(0x45); // fill result != 0
@@ -739,7 +964,7 @@ fn emit_insn(w: &mut W, i: u32, pc: u64, loop_depth: u32) -> bool {
             w.op(0x71);
             w.op(0x04);
             w.op(0x40);
-            w.fast_mem(size as u32, opc == 1, rd);
+            w.fast_mem(1u32 << size, opc == 1, rd); // byte count (4/8), not the encoded size field (2/3)
             w.bump();
             w.op(0x05);
             w.fallback(pc, loop_depth);
@@ -748,10 +973,135 @@ fn emit_insn(w: &mut W, i: u32, pc: u64, loop_depth: u32) -> bool {
             return false;
         }
     }
-    // b.cond reads NZCV, private to the core: delegate to the interpreter.
-    // Its status-1 path re-dispatches to the taken target (enqueued by discover).
+    // LDP/STP unsigned offset, X registers only. Assembler truth:
+    //   ldp x0,x1,[x2,#16]=0xa9410440  stp x0,x1,[x2,#16]=0xa9010440
+    //   W forms 0x29410440/0x29010440 (bit31=0) fall back; pre/post-index
+    //   (0xa9ff/0xa8c1) and SIMD pairs are excluded by bits29:23.
+    // The 16-byte access shares one uTLB page probe + one 4K no-cross guard.
+    if (i & 0x3f80_0000) == 0x2900_0000 && (i & 0xc000_0000) == 0x8000_0000 {
+        let load = bit(i, 22);
+        // imm7 is SIGNED (scaled by 8): assembler truth
+        //   ldp x2,x0,[x21,#-16] = 0xa97f02a2 (imm7=0x7e -> -16),
+        //   ldp x2,x0,[x21,#16]  = 0xa94102a2 (imm7=0x02 -> +16).
+        // Treating it as unsigned made the VA +1008 instead of -16.
+        let off = (sext(bits(i, 21, 15) as u64, 7) as i64) << 3;
+        let rt2 = bits(i, 14, 10);
+        if rn != 31 && rd != 31 && rt2 != 31 {
+            w.get_reg(rn);
+            if off != 0 {
+                w.i64c(off as i64);
+                w.op(0x7c); // i64.add
+            }
+            w.lset(L_VA);
+            // tag = (va >> 12) ^ ((va >> 55 & 1) << 56); exact compare.
+            w.lget(L_VA); w.i64c(12); w.op(0x88); w.lset(L_TAG);
+            w.lget(L_VA); w.i64c(55); w.op(0x88);
+            w.i64c(1); w.op(0x83); w.i64c(56); w.op(0x86);
+            w.lget(L_TAG); w.op(0x85); w.lset(L_TAG);
+            // ENT = utlb + 8 + 8*slot (flat tag array; matching delta at +1024).
+            w.lget(L_UTLB); w.lget(L_TAG); w.op(0xa7); // i32.wrap_i64
+            w.i32c(127); w.op(0x71); w.i32c(3); w.op(0x74);
+            w.i32c(8); w.op(0x6a); w.op(0x6a); w.lset(L_ENT);
+            // no page crossing for 16 bytes: (va & 0xfff) + 15 <= 0xfff.
+            w.lget(L_VA); w.i64c(0xfff); w.op(0x83);
+            w.i64c(15); w.op(0x7c); w.i64c(0xfff); w.op(0x58);
+            w.lset(L_NOCROSS);
+            // fast_ok = tag hit && no_cross.
+            w.lget(L_ENT); w.op(0x29); uleb(&mut w.c, 3); uleb(&mut w.c, 0);
+            w.lget(L_TAG); w.op(0x51); w.lget(L_NOCROSS); w.op(0x71);
+            w.ugen_ok(); w.op(0x71);
+            w.if_void();
+            w.fast_pair_mem(load, rd, rt2);
+            w.bump();
+            w.else_();
+            // miss: ask the host to fill, then retry the pair.
+            w.lget(L_BUS); w.lget(L_VA); w.op(0x10);
+            uleb(&mut w.c, FILL_FN as u64);
+            w.lset(L_ST);
+            w.refresh_ugen(); // pi3_tlb_fill may have published a new regime
+            w.lget(L_ST); w.i32c(0); w.op(0x47); // i32.ne: fill != 0
+            w.lget(L_NOCROSS); w.op(0x71);
+            w.if_void();
+            w.fast_pair_mem(load, rd, rt2);
+            w.bump();
+            w.else_();
+            w.fallback(pc, loop_depth + 2); // inside `if` inside `else`
+            w.end();
+            w.end();
+            return false;
+        }
+    }
+    // b.cond: native NZCV predicate (assembler truth 0x54008000/0x54008001).
+    // The taken target was enqueued by discover(), so a native region jump
+    // keeps the same control-flow as the old fallback path.
     if (i & 0xff00_0010) == 0x5400_0000 && bits(i, 3, 0) != 15 {
-        w.fallback(pc, loop_depth);
+        let target = pc.wrapping_add(sext((bits(i, 23, 5) as u64) << 2, 21) as u64);
+        w.bump();
+        w.read_flags();
+        w.cond(bits(i, 3, 0));
+        w.if_void();
+        w.route(target, loop_depth + 1);
+        w.end();
+        return false;
+    }
+    // CSEL/CSINC/CSINV/CSNEG (incl. CSET/CSETM aliases). Assembler truth:
+    // csel 0x9a820020, csinc 0x9a820420, csinv 0xda820020,
+    // csneg 0xda820420, cset 0x9a9f17e0. Mask from the interpreter
+    // (0x3fe00800 == 0x1a800000); op=bit30, op2=bit10 select the arm.
+    if (i & 0x3fe0_0800) == 0x1a80_0000 {
+        let op = bit(i, 30);
+        let op2 = bit(i, 10);
+        w.bump();
+        w.read_flags();
+        w.cond(bits(i, 15, 12));
+        w.if_i64();
+        w.get_reg(rn); // taken -> Rn (XZR when r31)
+        w.else_();
+        match ((op as u32) << 1) | (op2 as u32) {
+            0b00 => w.get_reg(rm),                                  // CSEL
+            0b01 => { w.get_reg(rm); w.i64c(1); w.op(0x7c); },      // CSINC
+            0b10 => { w.get_reg(rm); w.i64c(-1); w.op(0x85); },     // CSINV (~Rm)
+            _ => { w.i64c(0); w.get_reg(rm); w.op(0x7d); },         // CSNEG (-Rm)
+        }
+        w.end();
+        w.set_reg(rd, sf); // W forms zero-extend; Rn/Rm=31 read XZR
+        return false;
+    }
+    // CCMN/CCMP (immediate + register). Assembler truth:
+    // ccmp x1,x2,#5,eq=0xfa420025, ccmp w1,#7,#3,ne=0x7a471823,
+    // ccmn x1,x2,#0,eq=0xba420020, ccmn w1,#5,#2,ne=0x3a451822.
+    // op=bit30 (1=CCMP/SUB); bit11 selects imm5(bits20:16) vs register.
+    if (i & 0x3fe0_0000) == 0x3a40_0000 {
+        let op = bit(i, 30);
+        let imm_operand = bit(i, 11);
+        // ARM encodes the CCMP nibble as N=bit3,Z=bit2,C=bit1,V=bit0;
+        // jit_set_flags expects N=bit0,Z=bit1,C=bit2,V=bit3 — remap it.
+        let arm_nzcv = bits(i, 4, 0) & 0xf;
+        let nzcv = ((arm_nzcv >> 3) & 1) | (((arm_nzcv >> 2) & 1) << 1)
+            | (((arm_nzcv >> 1) & 1) << 2) | ((arm_nzcv & 1) << 3);
+        w.bump();
+        w.read_flags();
+        w.cond(bits(i, 15, 12));
+        w.if_void();
+        // Condition true: compare (Rn, operand) and publish fresh NZCV.
+        w.get_reg(rn); // XZR for r31 (CCMP never uses SP)
+        if !sf { w.mask32(); }
+        w.lset(L_A);
+        if imm_operand {
+            w.i64c(rm as i64);
+        } else {
+            w.get_reg(rm);
+        }
+        if !sf { w.mask32(); }
+        w.lset(L_B);
+        w.lget(L_A); w.lget(L_B);
+        w.op(if op { 0x7d } else { 0x7c });
+        w.lset(L_R);
+        w.nzcv_addsub(sf, op);
+        w.else_();
+        // Condition false: NZCV = the encoded nzcv nibble.
+        w.i32c(nzcv as i32); w.lset(L_FLAGS); w.flush_flags();
+        w.end();
         return false;
     }
     // Everything else: one interpreted instruction, then continue.
@@ -768,16 +1118,21 @@ fn assemble(body: &[u8]) -> Vec<u8> {
         uleb(m, p.len() as u64);
         m.extend_from_slice(p);
     };
-    // Types: 0 = f(i32,i32,i32,i32,i32)->i32 (the region), 1 = step, 2 = fill.
-    let mut t = vec![3u8, 0x60, 5, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f];
+    // Types: 0 = f(i32*5)->i32 (region), 1 = step, 2 = fill,
+    // 3 = jit_flags(i32)->i32, 4 = jit_set_flags(i32,i32)->().
+    let mut t = vec![5u8, 0x60, 5, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f];
     t.extend_from_slice(&[0x60, 3, 0x7f, 0x7f, 0x7e, 1, 0x7f]);
     t.extend_from_slice(&[0x60, 2, 0x7f, 0x7e, 1, 0x7f]);
+    t.extend_from_slice(&[0x60, 1, 0x7f, 1, 0x7f]);
+    t.extend_from_slice(&[0x60, 2, 0x7f, 0x7f, 0]);
     section(&mut m, 1, &t);
-    let mut imp = vec![3];
+    let mut imp = vec![5];
     for (name, desc) in [
         ("memory", &[0x02u8, 0x00, 0x00][..]),
         ("pi3_step_one", &[0x00u8, 0x01][..]),
         ("pi3_tlb_fill", &[0x00u8, 0x02][..]),
+        ("jit_flags", &[0x00u8, 0x03][..]),
+        ("jit_set_flags", &[0x00u8, 0x04][..]),
     ] {
         imp.push(3);
         imp.extend_from_slice(b"env");
@@ -786,11 +1141,11 @@ fn assemble(body: &[u8]) -> Vec<u8> {
         imp.extend_from_slice(desc);
     }
     section(&mut m, 2, &imp);
-    section(&mut m, 3, &[1, 0]); // one function of type 0 (index 2)
-    section(&mut m, 7, &[1, 1, b'f', 0x00, 2]); // export "f" = function 2
-    // Locals 5..16 as contiguous (count,type) groups matching the L_* indices:
-    // 7 i64 (L_A..L_PC) then 5 i32 (L_ST..L_NOCROSS).
-    let mut f = vec![2, 7, 0x7e, 5, 0x7f];
+    section(&mut m, 3, &[1, 0]); // one function of type 0 (index 4)
+    section(&mut m, 7, &[1, 1, b'f', 0x00, REGION_FN as u8]); // export "f"
+    // Locals 5..18 as contiguous (count,type) groups matching the L_* indices:
+    // 7 i64 (L_A..L_PC) then 7 i32 (L_ST..L_UGEN).
+    let mut f = vec![2, 7, 0x7e, 7, 0x7f];
     f.extend_from_slice(body);
     f.push(0x0b);
     let mut code = vec![1];
@@ -815,6 +1170,7 @@ fn compile(region: &Region) -> Option<i32> {
     w.lset(L_CNT);
     w.load64(w.off_pc);
     w.lset(L_PC);
+    w.refresh_ugen();
     w.loop_op();
     // Global budget guard (also stops a region-internal loop from running on).
     w.lget(L_CNT);
@@ -912,6 +1268,14 @@ impl JitWasm {
     /// Average guest instructions per call = stats()[3] / stats()[1].
     pub fn stats(&self) -> Vec<u32> {
         vec![self.compiled, self.calls, self.bails, self.insns_low]
+    }
+
+    /// True iff `pc` is the entry of an already-compiled region. The host
+    /// runner uses this to chain directly from one region into the next
+    /// without paying for a `pi3_step_one` dispatch — but only for regions
+    /// that exist, so an unseen pc still accumulates hits in `try_run`.
+    pub fn has_block(&self, pc: u64) -> bool {
+        self.cache.contains_key(&pc)
     }
 
     /// Try to run a compiled region at `pc`. Returns guest instructions

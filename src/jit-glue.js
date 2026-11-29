@@ -2,21 +2,28 @@
 // Modelled on the JIT block (jitCompile/jitReset) in danish9661/sbc-emu,
 // web/worker.js, BSD-3-Clause: https://github.com/danish9661/sbc-emu
 // Adaptation: a compiled block is a standalone WebAssembly module exporting
-// `f(cpu,bus,ram,utlb,budget)->i32`, with two host calls imported from globalThis
-// rather than installed in an indirect function table.
+// `f(cpu,bus,ram,utlb,budget)->i32`. Host calls (pi3_step_one / pi3_tlb_fill)
+// are NOT JS imports: the generated module reaches them with `call_indirect`
+// through the CORE module's exported funcref table. We instantiate each block
+// with `{ env: { memory: mem, table: globalThis.__pi3WasmTable } }`, sharing
+// the very same table the core uses, so its host-call indices stay valid.
 //
 // main.js loads this as a CLASSIC script BEFORE it dynamically imports the
 // wasm-bindgen core (pi_cpu/pi_cpu.js). wasm-bindgen resolves Rust externs
 // declared with #[wasm_bindgen(js_namespace = Pi3Jit)] to methods on this
 // object, so globalThis.Pi3Jit must exist when the core module is evaluated.
+// Immediately after importing the core, main.js publishes its exported table
+// as globalThis.__pi3WasmTable (the core is built with `--export-table`, so
+// that is mod.__indirect_function_table). Until that happens there is no
+// table, and jit_compile returns -1 (the interpreter takes over) rather than
+// throwing.
 //
 // Memory discovery (deferred to each call, since the core is not loaded yet
 // at script-evaluation time): use globalThis.__pi3WasmMemory if it is a
 // WebAssembly.Memory, or if its `.memory` is one (e.g. a module namespace or
 // a PiEmu instance); otherwise scan globalThis's own properties for the first
 // object with a WebAssembly.Memory `.memory`. No match => compile fails (-1).
-// Assumption: the Rust side publishes pi3_step_one/pi3_tlb_fill on globalThis
-// before calling jit_compile; pointers are wasm i32s (use |0 / >>>0).
+// Pointers are wasm i32s (use |0 / >>>0).
 (function () {
   'use strict';
 
@@ -38,6 +45,16 @@
     return null;
   }
 
+  // Host helpers published by main.js (wasm-bindgen wrappers are correct;
+  // passing RAW exports here made V8 do wasm->wasm calls but corrupted the
+  // guest PC in the REPL, so keep the wrappers).
+  function rawHosts() {
+    const step = globalThis.pi3_step_one;
+    const fill = globalThis.pi3_tlb_fill;
+    return (typeof step === 'function' && typeof fill === 'function')
+      ? { step, fill } : null;
+  }
+
   const fns = [];   // index -> compiled block's exported f
   const free = [];  // recycled indices
   let calls = 0, failures = 0;
@@ -46,14 +63,20 @@
     try {
       const mem = findMemory();
       if (!mem) throw new Error('wasm memory not found');
+      const hosts = rawHosts();
+      if (!hosts) throw new Error('raw wasm host functions not published');
       ptr >>>= 0; len >>>= 0;
       // Copy the bytes: buffer growth would detach a live view.
       const bytes = new Uint8Array(mem.buffer, ptr, len).slice();
       const mod = new WebAssembly.Module(bytes);
+      const table = globalThis.__pi3FunTable; // may be null: extra imports are ignored
       const inst = new WebAssembly.Instance(mod, { env: {
         memory: mem,
-        pi3_step_one: globalThis.pi3_step_one,
-        pi3_tlb_fill: globalThis.pi3_tlb_fill,
+        table,
+        pi3_step_one: hosts.step,
+        pi3_tlb_fill: hosts.fill,
+        jit_flags: globalThis.jit_flags,
+        jit_set_flags: globalThis.jit_set_flags,
       } });
       const f = inst.exports && inst.exports.f;
       if (typeof f !== 'function') throw new Error('block has no export f');
