@@ -3225,6 +3225,15 @@ The dominant post-boot shell fallback words are PAC/AUT hints (~40% of fallbacks
 - Verified: Playwright on a fresh preview — `~ #` in **2031 ms** (was ~22 s cold), status reads `RESTORED VM (default snapshot) — not a cold boot`, typed `echo SNAP_OK` round-trips, zero page errors; blob 55,835,551 B. Regenerate the blob/manifest whenever the core's guest-visible state layout changes (fingerprint covers blobs/IPS/quiet/version but not code-only changes).
 - Snapshot is explicitly labelled as restored — it is not a cold boot and must not be reported as one.
 
+### M140 — tracefs initcall skip; snapshot regenerated (DONE, uncommitted)
+
+- Post-M137 re-profile with `PI3_PCHIST` + kallsyms mapping (500 M run): `unwind_next`/`arch_stack_walk` account for ~220 M insns (44%) — a preempt-debug/unwind storm from `trace_hardirqs_on/off` slow paths; `arch_counter_get_cntpct` 26.8 M (unavoidable timekeeping); `__delay` 19.2 M (device probe waits). Rejected by execution: `deferred_probe_initcall` blacklist stalls before root; `param_sysfs_init` blacklist panics in usb_register_driver; `cpuidle.off=1` stalls, `nohz=off` worse.
+- Measured win: blacklisting the real C symbol **`tracer_init_tracefs`** moved `~ #` from 450,138,112 to **378,859,520 guest instructions (−15.7%)**, with VFS mount, init exec, zero panic/segfault. It does NOT remove the unwind storm; the saving is tracefs setup itself.
+- 20M pin re-pinned (fresh debug examples) to `pc=0xffffffc0082de470 x0=0xffffffc0095bd260 fault=null` at both slices. Default snapshot regenerated with the new bootargs: 46.7 MB, prompt at 375,390,208 insns, `manifest.coreRev=pi3-v2` (bumped scripts/snapshot-rev.txt; make-default-snapshot.mjs now reads the same file instead of git HEAD). Browser: prompt from default snapshot **1.65 s**, typed command works, zero errors.
+- Lazy NZCV in the wasm JIT (unkernel-inspired, 11/11 + 1218/1218 + smoke green) was REVERTED: 4-pair alternating A/B on the post-boot shell measured median 0.52× (JIT 6.60 vs interp 13.94 MIPS) — performance-negative.
+- Tool research: `clif-to-wasm` exists (Apache-2.0-with-LLVM-exception, CLIF→wasm JIT) but has no published throughput numbers; wasm branch-hinting (Baseline, CheerpX 7–10%) is the only <5-day idea with a credible claim, expected 0–10% here; V8 `call_indirect` inlining could give 1–8%; JSPI/memory64/tail calls do not add MIPS. None credibly bridges ~35 → 60 MIPS on Linux.
+- Battery: smoke 25/25, fuzzer 1218/1218 both, simd 309/309, mmu-tlb 18/18, pw-pi-linux 8/8, snapshot E2E ok.
+
 ## Key risks (M49: unicorn retired — the first two risks below are closed)
 
 - ~~Core patch (Phase 1) is the big unknown~~ CLOSED by the M49 removal:

@@ -53,7 +53,8 @@ console.log(out.trimEnd());
 // visible bootargs move the 20M pin (M117); both slice sizes agree.
 // Re-measured with a FRESH debug example after M137: the earlier pin was
 // taken from a stale binary. Both slice sizes agree on this value.
-const PIN = 'pc=0xffffffc0082de720 x0=0xffffffc0095bedc0 fault=null';
+// Re-pinned after adding tracer_init_tracefs to the blacklist (M140).
+const PIN = 'pc=0xffffffc0082de470 x0=0xffffffc0095bd260 fault=null';
 if (budget === '20000000' && (slice === '4096' || slice === undefined)) {
   const line = out.split('\n').find((l) => l.startsWith('triage\tn=')) || '';
   if (line.includes('fault=null') && !line.includes(PIN)) {

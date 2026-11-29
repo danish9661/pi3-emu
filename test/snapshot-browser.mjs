@@ -70,7 +70,11 @@ const sleepPoll = async (t0, budget, want) => {
 };
 
 try {
-  await page.goto(BASE, { waitUntil: 'networkidle', timeout: 60000 });
+  // M139: the app auto-restores a shipped default snapshot. Force a real
+  // cold boot for this benchmark, otherwise "coldAt" measures a restore.
+  const coldUrl = new URL(BASE);
+  coldUrl.searchParams.set('coldboot', '1');
+  await page.goto(coldUrl.href, { waitUntil: 'networkidle', timeout: 60000 });
 
   // Tolerant skip: older bundles may not ship the snapshot store/core APIs.
   await page.waitForFunction(() => !!globalThis.Pi3Snap, null, { timeout: 15000 }).catch(() => {});

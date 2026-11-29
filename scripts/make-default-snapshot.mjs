@@ -21,7 +21,6 @@
 // Env:    PI3_SNAP_BUDGET  (default 600000000 guest instructions)
 // Fails LOUDLY (non-zero exit) if the prompt never appears, the guest
 // faults, or the produced blob fails its header/fingerprint checks.
-import { execFileSync } from 'node:child_process';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -50,10 +49,9 @@ const STEP = SLICE * 256;
 
 function buildRev() {
   try {
-    const rev = execFileSync('git', ['rev-parse', '--short', 'HEAD'], {
-      cwd: ROOT, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
-    }).trim();
-    return rev || 'dev';
+    // Explicit snapshot-format rev (same file vite.config.js bakes), NOT
+    // git HEAD — a normal commit must not invalidate a valid snapshot.
+    return readFileSync(join(ROOT, 'scripts', 'snapshot-rev.txt'), 'utf8').trim() || 'dev';
   } catch (_) {
     return 'dev';
   }

@@ -1,9 +1,9 @@
 {
-  "coreRev": "pi3-v1",
+  "coreRev": "pi3-v2",
   "fingerprint": "9000482955402973680",
-  "insnsAtPrompt": 442499072,
+  "insnsAtPrompt": 375390208,
   "blob": "pi-linux-shell.bin",
-  "bytes": 55835551,
+  "bytes": 49000851,
   "ips": 26214400,
   "slice": 4096
 }
