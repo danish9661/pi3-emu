@@ -3200,6 +3200,16 @@ User task: reduce guest instructions to `~ #` by execution, editing only
 - Named snapshots: input + dropdown with size/timestamp metadata (`Pi3Snap.meta`), Save/Restore/Delete/Forget, empty-list message, RESTORED labels; legacy alias keys are still written so `test/snapshot-browser.mjs` keeps working.
 - Verified by execution on a fresh build: `pw-pi-linux` 8/8, `pw-verify` 29/29, `test/snapshot-browser.mjs` cold prompt **54.8 s** (M134 win), restore **2.72 s**; custom single-core E2E 25/25 and SMP E2E 17/17 (typed echo, Backspace edit, paste, Ctrl+C/Copy Log, named save/load/delete, zero page errors). `vite build` clean.
 
+### M136 note — Linux hot-loop profile and two honest negatives
+
+`PI3_INSNHIST` profiling of 1.5 B Linux boot instructions (release triage, 227.9 s under load) gave the first instruction-class census: data-processing immediate 30.88%, branch 30.82%, load/store 19.88%, misc/NOP 12.68%, data-processing register 4.30%, system/MSR/MRS 1.29%, exclusive/LSE 0.14%, SIMD/FP ~0%. Top raw words (decoded with `aarch64-none-elf-as`/objdump) are a single ~61 M-iteration kernel loop: `add x19,x19,#1` (4.10%), `b.ne` (4.10%), `cmp w1,#0x5c` / `#0x22` (4.09% each), `b.eq` (4.09%), `cbz w1` (4.09%), `ldrb w1,[x19,#1]` (3.84%), `cbnz w20` (3.71%), `ccmp w0,#0,#0,ne` (2.50%), `cmp w1,#0x5f` (2.49%), `ldrb w0,[x24,w1,sxtw]` (2.49%).
+
+Two implementations aimed at this were tried and REVERTED (tree back to HEAD, no shipped change):
+- Predecoded ops + dense `br_table` dispatch (arm64emu `pd.md` design): pins byte-identical and battery green, but interleaved release A/B was noise (unpinned median 42.15 vs 47.32 s; pinned median 44.05 vs 43.41 s — no credible ≥10% median win). Do not re-add without a pinned, ≥5-pair measurement that moves the median.
+- JIT native unsigned/register-offset LDRB/STRB: failed the 11-program differential (9/11: lirq, firmware diverged) and was never measured; reverted. Any byte-load arm needs a root-caused differential first.
+
+The dominant post-boot shell fallback words are PAC/AUT hints (~40% of fallbacks), a family already measured at 0.94× in M132. The remaining path to 60–100 MIPS on Linux is a wider, proven codegen tier or reducing that loop's guest instructions — not another unproven micro-optimization.
+
 ## Key risks (M49: unicorn retired — the first two risks below are closed)
 
 - ~~Core patch (Phase 1) is the big unknown~~ CLOSED by the M49 removal:
