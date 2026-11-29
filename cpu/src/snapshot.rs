@@ -1756,5 +1756,7 @@ pub fn restore4(
 #[cfg(not(target_arch = "wasm32"))]
 const _: [(); 11056] = [(); core::mem::size_of::<Runner>()];
 #[cfg(target_arch = "wasm32")]
-const _: [(); 304] = [(); core::mem::size_of::<Runner>()];
+// JIT verify mode added four JitWasm bookkeeping fields to Runner's
+// Option<JitWasm> on wasm (304 -> 376); JIT state is skipped in snapshots.
+const _: [(); 376] = [(); core::mem::size_of::<Runner>()];
 const _: [(); 8] = [(); core::mem::align_of::<Runner>()];

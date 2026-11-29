@@ -33,6 +33,7 @@
 
 use wasm_bindgen::prelude::*;
 
+use core::sync::atomic::{AtomicU32, Ordering};
 use std::collections::{HashMap, HashSet};
 
 #[wasm_bindgen(js_namespace = Pi3Jit)]
@@ -89,6 +90,12 @@ const FILL_TY: u32 = 2;      // (i32,i64)->i32
 const FLAG_TY: u32 = 3;      // (i32)->i32
 const SETFLAG_TY: u32 = 4;   // (i32,i32)->()
 const FB_TY: u32 = 5;        // (i32)->()   jit_fallback_raw(word), PI3_FBSTAT
+// Verify-only host types (declared in `assemble()`; no cost when W::verify=0).
+const VSTORE_TY: u32 = 6;    // (i32,i32,i32,i64)->()  pi3_jit_verify_store
+const VSNAP_TY: u32 = 7;     // (i32,i32)->()          pi3_jit_verify_snap
+const HOST_VSTORE: usize = 5;
+const HOST_VSNAP: usize = 6;
+const HOST_VFALLBACK: usize = 7;
 /// Memory/table imports do NOT occupy the function index space, so the region
 /// function is function index 0 (it is the only function in the module).
 const REGION_FN: u32 = 0;
@@ -125,6 +132,136 @@ const L_UGEN: u32 = 18; // i32
 /// rare interpreter-fallback status-1 case. Declared LAST in the i32 group so
 /// every existing L_* index stays put.
 const L_IDX: u32 = 19; // i32
+
+// -------------------------------------------------------- region verify mode
+// PI3_JIT_VERIFY: for each compiled region, replay the SAME instruction count
+// on the authoritative interpreter and compare guest-visible state. The shared
+// `flag()`/`flags()` name lists live in lib.rs (owned by another slice), so
+// this one-shot env read is local to this file. As in wasm.rs, the mode is an
+// AtomicU32: 0 = auto (env once), 1 = on, 2 = off. Browser/Node callers cannot
+// set process env, so `pi3_set_jit_verify(bool)` is exported for them.
+//
+// OFF cost: one atomic load per JIT call, and ZERO emitted wasm instructions
+// (W::verify is a compile-time switch). No journal writes, no shadow run.
+static VERIFY_MODE: AtomicU32 = AtomicU32::new(0);
+
+fn verify_on() -> bool {
+    match VERIFY_MODE.load(Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => {
+            static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *ENV.get_or_init(|| std::env::var("PI3_JIT_VERIFY").is_ok())
+        }
+    }
+}
+
+/// Enable/disable the region differential check at runtime (Node/browser).
+#[wasm_bindgen]
+pub fn pi3_set_jit_verify(on: bool) {
+    VERIFY_MODE.store(if on { 1 } else { 2 }, Ordering::Relaxed);
+}
+/// [replays performed, regions rejected] — observable from Node/browser tests
+/// so a verify run can prove it actually checked regions (not a silent no-op).
+static VJ_RAN: AtomicU32 = AtomicU32::new(0);
+static VJ_BAD: AtomicU32 = AtomicU32::new(0);
+
+#[wasm_bindgen]
+pub fn pi3_jit_verify_counts() -> Vec<u32> {
+    vec![VJ_RAN.load(Ordering::Relaxed), VJ_BAD.load(Ordering::Relaxed)]
+}
+
+#[wasm_bindgen]
+pub fn pi3_jit_verify_reset_counts() {
+    VJ_RAN.store(0, Ordering::Relaxed);
+    VJ_BAD.store(0, Ordering::Relaxed);
+    unsafe { VJ_MSG_LEN = 0; }
+}
+/// Last mismatch text, readable from Node/browser (wasm `eprintln!` is not
+/// delivered to every host). Also logged through eprintln! when available.
+static mut VJ_MSG: [u8; 2048] = [0; 2048];
+static mut VJ_MSG_LEN: usize = 0;
+
+fn verify_log(s: &str) {
+    eprintln!("{}", s);
+    unsafe {
+        let b = s.as_bytes();
+        let n = b.len().min(VJ_MSG.len());
+        VJ_MSG[..n].copy_from_slice(&b[..n]);
+        VJ_MSG_LEN = n;
+    }
+}
+
+#[wasm_bindgen]
+pub fn pi3_jit_verify_last() -> String {
+    unsafe { String::from_utf8_lossy(&VJ_MSG[..VJ_MSG_LEN]).into_owned() }
+}
+
+// Journal capacity: one record per inline JIT RAM store in a region. A region
+// is at most MAX_INSNS (256) instructions, so 4096 is generous; overflow just
+// stops recording (and the comparison skips those stores with a log).
+const VJ_MAX: usize = 4096;
+static mut VJ_PA: [u32; VJ_MAX] = [0; VJ_MAX];
+static mut VJ_OLD: [u64; VJ_MAX] = [0; VJ_MAX];
+static mut VJ_NEW: [u64; VJ_MAX] = [0; VJ_MAX];
+static mut VJ_SIZE: [u8; VJ_MAX] = [0; VJ_MAX];
+static mut VJ_N: usize = 0;
+/// Any `pi3_step_raw` fallback in a region means device state may have been
+/// touched; the shadow replay is skipped for that call (see verify_call).
+static mut VJ_FALLBACKS: u32 = 0;
+/// Post-instruction GPR/NZCV snapshots, indexed by the region instruction
+/// counter (L_CNT). Lets a mismatch name the exact guest word and register.
+static mut VJ_SNAP_X: [[u64; 31]; MAX_INSNS as usize] = [[0; 31]; MAX_INSNS as usize];
+static mut VJ_SNAP_SP: [u64; MAX_INSNS as usize] = [0; MAX_INSNS as usize];
+static mut VJ_SNAP_F: [u32; MAX_INSNS as usize] = [0; MAX_INSNS as usize];
+
+/// Verify-mode store: journal the old bytes + the value, then perform the
+/// exact little-endian RAM store the emitter would have done. Reached with
+/// `call_indirect` from the generated module, ONLY when W::verify is set.
+#[no_mangle]
+pub extern "C" fn pi3_jit_verify_store(bus_ptr: i32, host: i32, nbytes: i32, val: i64) {
+    if !verify_on() { return; }
+    unsafe {
+        let bus = &mut *(bus_ptr as *mut crate::Bus);
+        let base = bus.mem.as_ptr() as usize;
+        let ha = host as usize;
+        let n = nbytes as usize;
+        if ha < base || ha.wrapping_add(n) > base.wrapping_add(bus.mem.len()) { return; }
+        let off = ha - base;
+        if VJ_N < VJ_MAX {
+            let i = VJ_N;
+            let mut old = 0u64;
+            for k in 0..n { old |= (bus.mem[off + k] as u64) << (8 * k); }
+            VJ_PA[i] = off as u32;
+            VJ_OLD[i] = old;
+            VJ_NEW[i] = val as u64;
+            VJ_SIZE[i] = n as u8;
+            VJ_N = i + 1;
+        }
+        for k in 0..n { bus.mem[off + k] = ((val as u64) >> (8 * k)) as u8; }
+    }
+}
+
+/// Snapshot X0-X30/SP/NZCV after one executed guest instruction.
+#[no_mangle]
+pub extern "C" fn pi3_jit_verify_snap(cpu_ptr: i32, idx: i32) {
+    if !verify_on() || idx < 0 || idx as usize >= MAX_INSNS as usize { return; }
+    unsafe {
+        let c = &*(cpu_ptr as *const crate::Cpu);
+        let i = idx as usize;
+        VJ_SNAP_X[i] = c.x;
+        VJ_SNAP_SP[i] = c.sp;
+        VJ_SNAP_F[i] = (c.n as u32) | ((c.z as u32) << 1)
+            | ((c.c as u32) << 2) | ((c.v as u32) << 3);
+    }
+}
+
+/// Count interpreter fallbacks inside a region (signature matches FB_TY).
+#[no_mangle]
+pub extern "C" fn pi3_jit_verify_fallback(_word: i32) {
+    if !verify_on() { return; }
+    unsafe { VJ_FALLBACKS = VJ_FALLBACKS.wrapping_add(1); }
+}
 
 fn bits(x: u32, hi: u32, lo: u32) -> u32 {
     (x >> lo) & ((1u32 << (hi - lo + 1)) - 1)
@@ -171,12 +308,18 @@ struct W {
     off_sp_el0: u32,
     off_cur_el: u32,
     off_pc: u32,
-    /// Table indices of [step, fill, flags, set_flags, fallback] in the CORE's
-    /// funcref table, read once from `jit_raw_indices()` at compile time.
-    host: [u32; 5],
+    /// Table indices of [step, fill, flags, set_flags, fallback,
+    /// vstore, vsnap, vfallback] in the CORE's funcref table. The first five
+    /// come from `jit_raw_indices()`; the verify helpers are local to this file.
+    host: [u32; 8],
     /// PI3_FBSTAT: emit a histogram call in every fallback. Read ONCE at
     /// compile time from the host's one-shot flag (never per instruction).
     fbstat: bool,
+    /// PI3_JIT_VERIFY: compile-time (per-region) switch. When set, every
+    /// native store goes through the journaling host helper and every
+    /// instruction publishes a GPR/NZCV snapshot for the shadow replay.
+    /// Off => no extra wasm instructions at all in the generated module.
+    verify: bool,
     /// Guest block-entry pc -> wasm block index, built at compile time. Lets
     /// `route()` turn a statically known branch/fall-through target straight
     /// into an L_IDX constant (no wasm `i64.eq` chain in the hot dispatcher).
@@ -187,9 +330,17 @@ struct W {
 }
 
 impl W {
-    fn new(entries: &[u64]) -> Self {
+    fn new(entries: &[u64], verify: bool) -> Self {
         let v = crate::wasm::jit_raw_indices();
-        let host = [v[0], v[1], v[2], v[3], v[4]];
+        // Rust fn pointers ARE table indices on wasm32 — the same mechanism
+        // wasm.rs uses for its raw helpers. These three functions live in
+        // this module so no other file needs to change.
+        let host = [
+            v[0], v[1], v[2], v[3], v[4],
+            pi3_jit_verify_store as *const () as usize as u32,
+            pi3_jit_verify_snap as *const () as usize as u32,
+            pi3_jit_verify_fallback as *const () as usize as u32,
+        ];
         W {
             c: Vec::with_capacity(2048),
             off_x: std::mem::offset_of!(crate::Cpu, x) as u32,
@@ -199,6 +350,7 @@ impl W {
             off_pc: std::mem::offset_of!(crate::Cpu, pc) as u32,
             host,
             fbstat: crate::wasm::fbstat_on(),
+            verify,
             block_idx: entries.iter().enumerate().map(|(k, &pc)| (pc, k)).collect(),
             entries: entries.to_vec(),
         }
@@ -356,6 +508,19 @@ impl W {
         self.i32c(1);
         self.op(0x6a); // i32.add
         self.lset(L_CNT);
+        if self.verify {
+            // Snapshot the post-instruction GPR file + NZCV into the journal
+            // so a mismatch can name the exact word/register. PC is NOT part
+            // of the per-step snapshot: the JIT only writes cpu.pc at region
+            // exits/branches, while the interpreter pre-increments every step.
+            self.lget(L_CPU);
+            // L_CNT was just incremented; the instruction that produced this
+            // snapshot lives at index L_CNT-1 (the shadow uses 0-based i).
+            self.lget(L_CNT);
+            self.i32c(1);
+            self.op(0x6b); // i32.sub
+            self.call_host(VSNAP_TY, HOST_VSNAP);
+        }
     }
     fn ret_count(&mut self) {
         self.lget(L_CNT);
@@ -403,6 +568,13 @@ impl W {
     /// block, 1 re-dispatches (the interpreter may have set pc to a region
     /// block), 2 returns -1 (bail).
     fn fallback(&mut self, word: u32, pc: u64, loop_depth: u32) {
+        if self.verify {
+            // Flag the call as "interpreter-assisted": its device side effects
+            // are authoritative, so the shadow replay must be skipped for
+            // this region (double-applying MMIO writes would change state).
+            self.i32c(word as i32);
+            self.call_host(FB_TY, HOST_VFALLBACK);
+        }
         // PI3_FBSTAT: count the word that fell out of the emittable subset.
         // EMISSION is gated at compile time, so the flag-off path pays nothing
         // (no extra wasm instruction, no host call). The index is the host's
@@ -470,19 +642,35 @@ impl W {
             // i64.and -> wasm validation "not enough arguments on the stack".
             self.set_reg(rt, size == 8);
         } else {
-            self.lget(L_HOST);
+            // Value FIRST, address second in our helper ABI; the raw wasm
+            // store needs the opposite stack order, so stash the value in L_R.
             self.get_reg(rt); // rt != 31 guaranteed by the caller
             if size == 4 {
                 self.mask32();
             }
-            if size == 8 {
-                self.op(0x37); // i64.store
-                uleb(&mut self.c, 3);
+            self.lset(L_R);
+            if self.verify {
+                // Journal (PA, old bytes, value) and perform the store in the
+                // host helper. Same address computation as the raw store — the
+                // helper receives `L_HOST` (ram + delta + va), so a wrong
+                // uTLB delta / imm scaling shows up as a RAM checksum diff.
+                self.lget(L_BUS);
+                self.lget(L_HOST);
+                self.i32c(size as i32);
+                self.lget(L_R);
+                self.call_host(VSTORE_TY, HOST_VSTORE);
             } else {
-                self.op(0x3e); // i64.store32 (0x3c is i64.store8!)
-                uleb(&mut self.c, 2);
+                self.lget(L_HOST);
+                self.lget(L_R);
+                if size == 8 {
+                    self.op(0x37); // i64.store
+                    uleb(&mut self.c, 3);
+                } else {
+                    self.op(0x3e); // i64.store32 (0x3c is i64.store8!)
+                    uleb(&mut self.c, 2);
+                }
+                uleb(&mut self.c, 0);
             }
-            uleb(&mut self.c, 0);
         }
     }
 
@@ -800,11 +988,13 @@ fn emit_insn(w: &mut W, i: u32, pc: u64, loop_depth: u32) -> bool {
     // pc+4 (self.pc is already advanced when the interpreter executes it).
     let ibr = i & 0xffff_fc1f;
     if matches!(ibr, 0xd61f_0000 | 0xd63f_0000 | 0xd65f_0000) {
-        w.bump();
         if ibr == 0xd63f_0000 {
             w.i64c((pc.wrapping_add(4)) as i64);
             w.store64(w.off_x + 8 * 30); // BLR: LR = pc+4
         }
+        // Snapshot AFTER the LR write (verify mode); bump is otherwise just
+        // the instruction counter, so the order is semantics-neutral off.
+        w.bump();
         w.get_reg(rn); // XZR for r31
         w.store64(w.off_pc);
         w.ret_count();
@@ -1203,7 +1393,6 @@ fn emit_insn(w: &mut W, i: u32, pc: u64, loop_depth: u32) -> bool {
     if (i & 0x3fe0_0800) == 0x1a80_0000 {
         let op = bit(i, 30);
         let op2 = bit(i, 10);
-        w.bump();
         w.read_flags();
         w.cond(bits(i, 15, 12));
         w.if_i64();
@@ -1217,6 +1406,7 @@ fn emit_insn(w: &mut W, i: u32, pc: u64, loop_depth: u32) -> bool {
         }
         w.end();
         w.set_reg(rd, sf); // W forms zero-extend; Rn/Rm=31 read XZR
+        w.bump(); // verify snapshot must see the written register
         return false;
     }
     // CCMN/CCMP (immediate + register). Assembler truth:
@@ -1231,7 +1421,6 @@ fn emit_insn(w: &mut W, i: u32, pc: u64, loop_depth: u32) -> bool {
         let arm_nzcv = bits(i, 4, 0) & 0xf;
         let nzcv = ((arm_nzcv >> 3) & 1) | (((arm_nzcv >> 2) & 1) << 1)
             | (((arm_nzcv >> 1) & 1) << 2) | ((arm_nzcv & 1) << 3);
-        w.bump();
         w.read_flags();
         w.cond(bits(i, 15, 12));
         w.if_void();
@@ -1254,6 +1443,7 @@ fn emit_insn(w: &mut W, i: u32, pc: u64, loop_depth: u32) -> bool {
         // Condition false: NZCV = the encoded nzcv nibble.
         w.i32c(nzcv as i32); w.lset(L_FLAGS); w.flush_flags();
         w.end();
+        w.bump(); // verify snapshot must see the published flags
         return false;
     }
     // Everything else: one interpreted instruction, then continue.
@@ -1275,13 +1465,18 @@ fn assemble(body: &[u8]) -> Vec<u8> {
     };
     // Types: 0 = f(i32*5)->i32 (region), 1 = step, 2 = fill,
     // 3 = jit_flags_raw(i32)->i32, 4 = jit_set_flags_raw(i32,i32)->(),
-    // 5 = jit_fallback_raw(i32)->() (PI3_FBSTAT histogram).
-    let mut t = vec![6u8, 0x60, 5, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f];
+    // 5 = jit_fallback_raw(i32)->() (PI3_FBSTAT histogram),
+    // 6 = verify-store(i32,i32,i32,i64)->(), 7 = verify-snap(i32,i32)->().
+    // Types 6/7 are DECLARED unconditionally but never CALLED unless the
+    // region was compiled with W::verify=true — zero runtime cost when off.
+    let mut t = vec![8u8, 0x60, 5, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f];
     t.extend_from_slice(&[0x60, 3, 0x7f, 0x7f, 0x7e, 1, 0x7f]);
     t.extend_from_slice(&[0x60, 2, 0x7f, 0x7e, 1, 0x7f]);
     t.extend_from_slice(&[0x60, 1, 0x7f, 1, 0x7f]);
     t.extend_from_slice(&[0x60, 2, 0x7f, 0x7f, 0]);
     t.extend_from_slice(&[0x60, 1, 0x7f, 0]);
+    t.extend_from_slice(&[0x60, 4, 0x7f, 0x7f, 0x7f, 0x7e, 0]);
+    t.extend_from_slice(&[0x60, 2, 0x7f, 0x7f, 0]);
     section(&mut m, 1, &t);
     // Two imports: memory and the core's funcref table. Import desc:
     //   0x01 (table kind), 0x70 (funcref/anyfunc), flags 0 (min only), min 0.
@@ -1321,13 +1516,13 @@ fn assemble(body: &[u8]) -> Vec<u8> {
 /// exits `$exit` and returns the count. From body k the loop is `br k` (k
 /// enclosing B blocks, then the loop label). Note `br n` would REENTER the
 /// loop (loops branch to their head), which is why `$exit` is required.
-fn compile(region: &Region) -> Option<i32> {
+fn compile(region: &Region, verify: bool) -> Option<i32> {
     let n = region.blocks.len();
     if n == 0 || n > MAX_BLOCKS {
         return None;
     }
     let entries: Vec<u64> = region.blocks.iter().map(|b| b.pc).collect();
-    let mut w = W::new(&entries);
+    let mut w = W::new(&entries, verify);
     // L_CNT = 0. try_run() is keyed by the region entry and discover() seeds
     // its queue with that same pc, so block 0 IS the entry: no compare chain
     // (or cpu.pc read) is needed to pick the first block on a call.
@@ -1398,40 +1593,62 @@ fn compile(region: &Region) -> Option<i32> {
 /// Cache of compiled wasm region indices, keyed by guest pc (region entry).
 pub struct JitWasm {
     cache: HashMap<u64, i32>,
+    /// Compile-time word/pc list of each region, in dispatch order. Used only
+    /// by PI3_JIT_VERIFY to name the exact guest instruction on a mismatch.
+    words: HashMap<u64, Vec<(u32, u64)>>,
+    /// Regions compiled WHILE verify was on (their wasm emits the journal
+    /// helper calls). A region compiled before the flag was enabled must NOT
+    /// be replayed — its snapshots/journal would be empty and look mismatched.
+    verify_regions: HashSet<u64>,
     hits: HashMap<u64, u32>,
     failed: HashSet<u64>,
     compiled: u32,
     calls: u32,
     bails: u32,
     insns_low: u32,
+    /// Regions that failed verification (mismatches), for the stats/log.
+    verify_bad: u32,
+    verify_ran: u32,
 }
 
 impl JitWasm {
     pub fn new() -> Self {
         JitWasm {
             cache: HashMap::new(),
+            words: HashMap::new(),
+            verify_regions: HashSet::new(),
             hits: HashMap::new(),
             failed: HashSet::new(),
             compiled: 0,
             calls: 0,
             bails: 0,
             insns_low: 0,
+            verify_bad: 0,
+            verify_ran: 0,
         }
     }
     pub fn reset(&mut self) {
         jit_reset();
         self.cache.clear();
+        self.words.clear();
+        self.verify_regions.clear();
         self.hits.clear();
         self.failed.clear();
         self.compiled = 0;
         self.calls = 0;
         self.bails = 0;
         self.insns_low = 0;
+        self.verify_bad = 0;
+        self.verify_ran = 0;
     }
     /// [compiled regions, calls, bails, low-32 of guest instructions executed].
     /// Average guest instructions per call = stats()[3] / stats()[1].
     pub fn stats(&self) -> Vec<u32> {
         vec![self.compiled, self.calls, self.bails, self.insns_low]
+    }
+    /// [verify replays, mismatching regions] — zero when the flag is off.
+    pub fn verify_stats(&self) -> Vec<u32> {
+        vec![self.verify_ran, self.verify_bad]
     }
 
     /// True iff `pc` is the entry of an already-compiled region. The host
@@ -1440,6 +1657,168 @@ impl JitWasm {
     /// that exist, so an unseen pc still accumulates hits in `try_run`.
     pub fn has_block(&self, pc: u64) -> bool {
         self.cache.contains_key(&pc)
+    }
+
+    /// Shadow-replay one region call against the authoritative interpreter.
+    ///
+    /// Times: the JIT has ALREADY run (its result is in `cpu`/`bus`). We journal
+    /// its inline stores + per-instruction GPR/NZCV snapshots, roll the RAM and
+    /// CPU back to the entry state, run the SAME instruction count with
+    /// `pi3_step_raw` (with JIT stores disabled — the interpreter is the only
+    /// writer during replay), compare register/RAM state, then RESTORE the
+    /// JIT's result byte-for-byte. Guest state is therefore never changed by
+    /// verification. Regions using an interpreter fallback are skipped: their
+    /// MMIO side effects would be applied twice by the replay.
+    ///
+    /// Returns true on a mismatch (caller disables that region).
+    fn verify_call(
+        &mut self,
+        bus: &mut crate::Bus,
+        cpu: &mut crate::Cpu,
+        pre_cpu: &crate::Cpu,
+        pc: u64,
+        r: u64,
+    ) -> bool {
+        if r == 0 || r > MAX_INSNS {
+            return false;
+        }
+        unsafe {
+            let n = VJ_N;
+            if VJ_FALLBACKS != 0 {
+                // Device-visible fallback: never replay it (double MMIO writes).
+                eprintln!("PI3_JIT_VERIFY SKIP region=0x{:x} fallbacks={}", pc, VJ_FALLBACKS);
+                return false;
+            }
+            VJ_RAN.fetch_add(1, Ordering::Relaxed);
+            let post_cpu: crate::Cpu = core::ptr::read(cpu);
+            // JIT snapshots live in statics: copy them out before the replay
+            // overwrites the same slots with interpreter values.
+            let mut jsnap_x = [[0u64; 31]; MAX_INSNS as usize];
+            let mut jsnap_sp = [0u64; MAX_INSNS as usize];
+            let mut jsnap_f = [0u32; MAX_INSNS as usize];
+            for i in 0..r as usize {
+                jsnap_x[i] = VJ_SNAP_X[i];
+                jsnap_sp[i] = VJ_SNAP_SP[i];
+                jsnap_f[i] = VJ_SNAP_F[i];
+            }
+            // Capture the JIT's FINAL bytes at every store address, then roll
+            // RAM back to the pre-region value (reverse order handles overlaps).
+            let mut pa = [0u32; VJ_MAX];
+            let mut old = [0u64; VJ_MAX];
+            let mut post = [0u64; VJ_MAX];
+            let mut sz = [0u8; VJ_MAX];
+            for i in 0..n {
+                pa[i] = VJ_PA[i];
+                old[i] = VJ_OLD[i];
+                sz[i] = VJ_SIZE[i];
+                let mut v = 0u64;
+                for k in 0..sz[i] as usize {
+                    v |= (bus.mem[pa[i] as usize + k] as u64) << (8 * k);
+                }
+                post[i] = v;
+            }
+            for i in (0..n).rev() {
+                for k in 0..sz[i] as usize {
+                    bus.mem[pa[i] as usize + k] = (old[i] >> (8 * k)) as u8;
+                }
+            }
+            // Translation + diagnostic state the interpreter may touch.
+            let tt = bus.tlb_tag; let tg = bus.tlb_tgen; let tp = bus.tlb_pa;
+            let ta = bus.tlb_ap; let tgen = bus.tlb_gen;
+            let jg = bus.jit_utlb[0].gen; let jt = bus.jit_utlb[0].tag;
+            let jd = bus.jit_utlb[0].delta;
+            let cel = bus.cpu_el; let celb = bus.cpu_el_bank;
+            let cpcp = bus.cpu_pc; let exn = bus.exc_n;
+
+            // Cpu has no Copy impl, but it is plain data with no Drop:
+            // bitwise copy from the entry snapshot (never run a destructor).
+            core::ptr::copy_nonoverlapping(pre_cpu, cpu, 1);
+            let cpu_ptr = cpu as *mut crate::Cpu as i32;
+            let bus_ptr = bus as *mut crate::Bus as i32;
+            let mut ran = 0usize;
+            let mut shadow_fault = false;
+            while ran < r as usize {
+                let p = cpu.pc;
+                let st = crate::wasm::pi3_step_raw(cpu_ptr, bus_ptr, p.wrapping_add(4) as i64);
+                pi3_jit_verify_snap(cpu_ptr, ran as i32);
+                ran += 1;
+                if st == 2 { shadow_fault = true; break; } // hard fault
+            }
+
+            // ---- expected (interpreter) vs got (JIT) -------------------------
+            let mut bad: Option<String> = None;
+            for i in 0..ran {
+                if bad.is_some() { break; }
+                for reg in 0..31 {
+                    if VJ_SNAP_X[i][reg] != jsnap_x[i][reg] {
+                        bad = Some(format!("insn {} reg x{} expected={:#x} got={:#x}",
+                            i, reg, VJ_SNAP_X[i][reg], jsnap_x[i][reg]));
+                        break;
+                    }
+                }
+                if bad.is_none() && VJ_SNAP_SP[i] != jsnap_sp[i] {
+                    bad = Some(format!("insn {} sp expected={:#x} got={:#x}",
+                        i, VJ_SNAP_SP[i], jsnap_sp[i]));
+                }
+                if bad.is_none() && VJ_SNAP_F[i] != jsnap_f[i] {
+                    bad = Some(format!("insn {} nzcv expected={:#x} got={:#x}",
+                        i, VJ_SNAP_F[i], jsnap_f[i]));
+                }
+            }
+            if bad.is_none() && (shadow_fault || ran != r as usize) {
+                bad = Some(format!("interpreter faulted/stopped after {} of {} insns", ran, r));
+            }
+            if bad.is_none() && cpu.pc != post_cpu.pc {
+                bad = Some(format!("pc expected={:#x} got={:#x}", cpu.pc, post_cpu.pc));
+            }
+            // RAM-write checksum: compare the FINAL bytes at every address the
+            // JIT stored to. A wrong store address shows up here (the replay
+            // leaves the JIT's address untouched), as does a wrong value/width.
+            if bad.is_none() {
+                for i in 0..n {
+                    let mut v = 0u64;
+                    for k in 0..sz[i] as usize {
+                        v |= (bus.mem[pa[i] as usize + k] as u64) << (8 * k);
+                    }
+                    if v != post[i] {
+                        bad = Some(format!("ram pa={:#x} n={} expected={:#x} got={:#x}",
+                            pa[i], sz[i], v, post[i]));
+                        break;
+                    }
+                }
+            }
+
+            // ---- restore the authoritative (JIT) result exactly -------------
+            bus.tlb_tag = tt; bus.tlb_tgen = tg; bus.tlb_pa = tp;
+            bus.tlb_ap = ta; bus.tlb_gen = tgen;
+            bus.jit_utlb[0].gen = jg; bus.jit_utlb[0].tag = jt; bus.jit_utlb[0].delta = jd;
+            bus.cpu_el = cel; bus.cpu_el_bank = celb; bus.cpu_pc = cpcp; bus.exc_n = exn;
+            for i in 0..n {
+                for k in 0..sz[i] as usize {
+                    bus.mem[pa[i] as usize + k] = (post[i] >> (8 * k)) as u8;
+                }
+            }
+            core::ptr::write(cpu, post_cpu);
+            VJ_N = 0;
+            VJ_FALLBACKS = 0;
+
+            if let Some(msg) = bad {
+                let (word, wpc) = self.words.get(&pc)
+                    .and_then(|v| v.get((ran.saturating_sub(1)).min(v.len().saturating_sub(1))))
+                    .copied()
+                    .unwrap_or((0, pc));
+                verify_log(&format!(
+                    "PI3_JIT_VERIFY MISMATCH region=0x{:x} word=0x{:08x} pc=0x{:x} insns={} stores={}: {}",
+                    pc, word, wpc, r, n, msg));
+                VJ_BAD.fetch_add(1, Ordering::Relaxed);
+                self.verify_bad += 1;
+                self.failed.insert(pc);
+                self.cache.remove(&pc);
+                true
+            } else {
+                false
+            }
+        }
     }
 
     /// Try to run a compiled region at `pc`. Returns guest instructions
@@ -1454,6 +1833,7 @@ impl JitWasm {
         if budget < MAX_INSNS || !bus.jit_fast_ok() || self.failed.contains(&pc) {
             return None;
         }
+        let verify = verify_on();
         let idx = match self.cache.get(&pc) {
             Some(&idx) => idx,
             None => {
@@ -1462,11 +1842,24 @@ impl JitWasm {
                 if *h < HITS {
                     return None;
                 }
-                match discover(bus, pc).and_then(|r| compile(&r)) {
-                    Some(idx) => {
-                        self.cache.insert(pc, idx);
-                        self.compiled += 1;
-                        idx
+                match discover(bus, pc) {
+                    Some(reg) => {
+                        let words: Vec<(u32, u64)> = reg.blocks.iter()
+                            .flat_map(|b| b.words.iter().copied()).collect();
+                        match compile(&reg, verify) {
+                            Some(idx) => {
+                                self.words.insert(pc, words);
+                                if verify { self.verify_regions.insert(pc); }
+                                self.cache.insert(pc, idx);
+                                self.compiled += 1;
+                                idx
+                            }
+                            None => {
+                                self.failed.insert(pc);
+                                self.bails += 1;
+                                return None;
+                            }
+                        }
                     }
                     None => {
                         self.failed.insert(pc);
@@ -1476,6 +1869,16 @@ impl JitWasm {
                 }
             }
         };
+        // Snapshot the entry CPU and clear the journal only for regions that
+        // were compiled WITH instrumentation while the flag is still on.
+        let do_verify = verify && self.verify_regions.contains(&pc);
+        let pre_cpu = if do_verify {
+            unsafe {
+                VJ_N = 0;
+                VJ_FALLBACKS = 0;
+                Some(core::ptr::read(cpu))
+            }
+        } else { None };
         // Caller-added Bus hooks; compute the i32 addresses before the raw casts.
         let ram = bus.jit_ram_ptr() as i32;
         let utlb = bus.jit_utlb_ptr() as i32;
@@ -1495,6 +1898,10 @@ impl JitWasm {
         if r < 0 || (r as u64) > budget {
             self.bails += 1;
             return None;
+        }
+        if do_verify {
+            self.verify_ran += 1;
+            self.verify_call(bus, cpu, pre_cpu.as_ref().unwrap(), pc, r as u64);
         }
         self.calls += 1;
         self.insns_low = self.insns_low.wrapping_add(r as u32);

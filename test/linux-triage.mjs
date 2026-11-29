@@ -79,6 +79,14 @@ if (Number(budget) >= 1_000_000_000) {
     ['prompt reached', prompt > 0],
     // M137: blacklisting trace_eval_init removed the ftrace eval-map
     // parser loop (58% of boot); the prompt now lands at ~446M insns.
+    // M142: cmdline candidates to cut guest work were measured with
+    // PI3_EXTRA_BOOTARGS (fresh release triage, 700M budget). Baseline
+    // 377794560; ftrace=off/traceoff_on_warning slower, nohz_full=0 /
+    // isolcpus=nohz,0 / stack_depot_disable=1 / loglevel=1 within noise,
+    // trace_options=noirq-info and an of_platform_default_populate_init
+    // blacklist lose the prompt, best optional-device blacklist 367796224
+    // (-2.65%). None reached the 5% bar, so BOOTARGS and this bound stay
+    // as-is. Details in AGENTS.md M142.
     ['prompt <= 600000000 insns', prompt > 0 && prompt <= 600_000_000],
     ['VFS: Mounted root', count('VFS: Mounted root') >= 1],
     ['Run /bin/sh as init process', firstN('Run /bin/sh as init process') > 0],

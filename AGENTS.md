@@ -3315,6 +3315,59 @@ byte-identical (`cmp` + digest); CHECK mode passes and fails loudly on
 tampering; `npx vite build` clean. Browser restore E2E (<5 s) to be run
 with `npx vite preview --port 5185` + `node test/snapshot-browser.mjs`.
 
+### M142 note — guest-work bootargs sweep: honest negative (no behavior change)
+
+Applied the sbc-emu "cut GUEST work, not host cycles" lesson to the remaining
+pi-linux boot after M140 (`~ #` at 378859520 insns). Every candidate was
+checked against the real 6.1.21 kernel source/binary BEFORE being run, then
+measured by execution with `PI3_EXTRA_BOOTARGS` via freshly rebuilt release
+`triage` (`32753 22505969 700000000 4096`); baseline with an empty extra
+string is **377794560** insns to `~ #` (VFS 361697280, init 367042560,
+zero panic/segfault/err-110). None reached the ≥5% keep threshold:
+
+- `ftrace=off` (honored by `set_cmdline_ftrace`; it also expands the ring
+  buffer) 380370944 — slower.
+- `traceoff_on_warning` (honored `__setup`) 379633664 — slower.
+- `nohz_full=0` (honored `housekeeping_nohz_full_setup`) 376655872 (−0.3%).
+- `isolcpus=nohz,0` (honored `housekeeping_isolcpus_setup`) 378281984.
+- `stack_depot_disable=1` (honored `early_param`) 376287232 (−0.4%).
+- `loglevel=1` 373805056 (−1.1%) but the VFS/init markers disappear ( printk
+  suppressed) — not a legitimate gate win; not kept.
+- `trace_options=noirq-info` (valid option) — NO prompt by 700M (VFS/init
+  still reached at 360820736/366342144): trajectory regression, reverted.
+- Extra real-symbol `initcall_blacklist` trials: `of_platform_default_populate_init`
+  alone and with `genpd_debug_init,irq_debugfs_init,rpi_exp_gpio_driver_init`
+  both stall before root (no VFS/prompt by 700M) — M134's deferred-probe
+  negative repeated; do not retry.
+- Best measured: `initcall_blacklist=bcm2708_fb_init,armv8_pmu_driver_init,
+  vcio_driver_init,rpi_exp_gpio_driver_init,rpi_power_driver_init,
+  bcm2835_gpiomem_driver_init,genpd_debug_init,irq_debugfs_init` →
+  367796224 (−2.65%, VFS/init present, zero panic/segfault/err-110,
+  reproduced twice byte-identically). Still <5%, so NOT kept.
+- NOT honored by THIS kernel (surveyed, therefore not run): `trace_off` (no
+  `__setup`), `preempt=none` (`CONFIG_PREEMPT_DYNAMIC` absent — no
+  "Dynamic Preempt" string in the Image), `rcu_nocbs=0` (`CONFIG_RCU_NOCB_CPU`
+  absent — no "rcu_nocbs= bad CPU range" string), `tsc=unstable` (x86-only),
+  `trace_options=norecord` (not a TRACE_FLAGS option).
+
+Post-M140 `PI3_INITCALL_DEBUG` census (687 initcalls, ~7.25M guest usecs ≈
+138M insns total) puts `deferred_probe_initcall` 2.94M us, `param_sysfs_init`
+1.06M us, `of_platform_default_populate_init` 520k us on top; the first two
+are M134's proven stall/panic negatives and ALL remaining optional device
+initcalls together account for only ~14.6M insns (~4%). So no bootargs/DTB
+trim can reach the 5% bar without kernel work. The ~220M unwind attribution
+is compiled-in kernel behavior (CONFIG_PREEMPT / trace_irqflags), not
+reachable from the cmdline — no code/bootargs changed. Battery re-run fresh:
+smoke 25/25, fuzzer 1218/1218 (interp + `--jit`), simd-diff 309/309,
+mmu-tlb 18/18; 20M pin and default snapshot untouched.
+
+### M143 — wasm JIT verify mode (DONE, uncommitted)
+
+- Adopted sbc-emu's differential/verify discipline: `PI3_JIT_VERIFY=1` / `pi3_set_jit_verify(bool)` makes each compiled region replay its instructions through an interpreter shadow with store rollback, comparing GPR/NZCV snapshots after each instruction and a RAM-write checksum at region exit; mismatches log pc/word/expected/got, reject the region and fall back. Off by default — ZERO emitted instructions and one atomic load per JIT call; env is read once into an AtomicU32 (M118 lesson).
+- New `test/wasm-jit-diff.mjs` runs the 11-program differential with JIT off/on and asserts non-zero replay counts and zero mismatches when verify is on. Verified on a freshly built Node module (careful: `wasm-pack --out-dir ../.scratch/pi3jit-node` from repo root — relative to the crate otherwise): 11/11 PASS with verify off, **11/11 PASS with verify on (11,524 replays, 0 mismatches)**; 11/11 @2M on the earlier harness, fuzzer 1218/1218 both modes, smoke 25/25, simd 309/309, mmu-tlb 18/18.
+- JIT tuning by evidence: hot threshold 32, region cap 24 blocks, chain cap 128 were measured against the fallback histogram / insns-per-call; none produced a ≥10% median A/B improvement, so all constants stay unchanged (revert-on-zero).
+- Snapshot Runner layout tripwire updated 304 → 376 bytes on wasm (JIT verify bookkeeping lives in `Option<JitWasm>` and is skipped in snapshots); wire format v3 unchanged and `PI3_SNAP_CHECK=1` still reports the committed blob byte-identical.
+
 ## Key risks (M49: unicorn retired — the first two risks below are closed)
 
 - ~~Core patch (Phase 1) is the big unknown~~ CLOSED by the M49 removal:

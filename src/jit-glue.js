@@ -66,6 +66,13 @@
       globalThis.PI3_WASMJIT_JS === '1' || (q && q.get('wasmjitjs') === '1');
     const fbstat = env.PI3_FBSTAT === '1' || globalThis.PI3_FBSTAT === 1 ||
       globalThis.PI3_FBSTAT === '1' || (q && q.get('fbstat') === '1');
+    // PI3_JIT_VERIFY: region-vs-interpreter differential check. The Rust flag
+    // is local to cpu/src/jit_wasm.rs (the shared flag lists are not in scope)
+    // and is set through the exported free function. Browser module exports
+    // are not global, so a Node harness publishes it; a browser harness can
+    // call Pi3Jit.setVerify(true) after importing the core module directly.
+    const verify = env.PI3_JIT_VERIFY === '1' || globalThis.PI3_JIT_VERIFY === 1 ||
+      globalThis.PI3_JIT_VERIFY === '1' || (q && q.get('jitverify') === '1');
     const emu = globalThis.__pi3Emu;
     // jit_compile runs INSIDE PiEmu::run(), while wasm-bindgen holds a &mut
     // borrow of the emu. Calling an emu METHOD there throws "recursive use of
@@ -83,6 +90,13 @@
     // Do not turn the histogram OFF here: an explicit set_fbstat(true) from a
     // test harness must survive a later lazy detect.
     if (fbstat) apply(globalThis.pi3_set_fbstat, emu && emu.set_fbstat, true);
+    if (verify) {
+      // No instance method exists: the setter is a free function exported
+      // from jit_wasm.rs. If it has not been published yet, Pi3Jit.setVerify
+      // below retries on the next call.
+      try { if (globalThis.pi3_set_jit_verify) globalThis.pi3_set_jit_verify(true); }
+      catch (_) { /* leave verify off; never break the emulator */ }
+    }
   }
 
   const fns = [];   // table index -> true when a region is installed there
@@ -161,5 +175,21 @@
     return [live, calls, failures];
   }
 
-  globalThis.Pi3Jit = { jit_compile, jit_call, jit_reset, jit_stats };
+  // Verify-mode control. The Rust setter/counters are free exports of the
+  // core; Node harnesses publish them as globals (see test/wasm-jit-diff.mjs).
+  // Never throws into the emulator if an older core lacks them.
+  function setVerify(on) {
+    try {
+      if (globalThis.pi3_set_jit_verify) { globalThis.pi3_set_jit_verify(!!on); return true; }
+    } catch (_) {}
+    return false;
+  }
+  function verifyCounts() {
+    try {
+      if (globalThis.pi3_jit_verify_counts) return globalThis.pi3_jit_verify_counts();
+    } catch (_) {}
+    return null;
+  }
+
+  globalThis.Pi3Jit = { jit_compile, jit_call, jit_reset, jit_stats, setVerify, verifyCounts };
 })();
