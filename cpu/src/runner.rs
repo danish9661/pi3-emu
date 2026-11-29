@@ -482,6 +482,16 @@ impl Runner {
                 cpu.daif = 0xf;
                 self.saved_pc = Some(cpu.pc);
                 self.irqs += 1;
+                // S3 IPI delivery trace (PI3_IPITRACE, OnceLock-gated in
+                // lib.rs — no per-instruction getenv). `src` is the target
+                // core's gated mailbox bits (bits 4..7 of CORE_IRQ_SRC);
+                // `daif` is the PRE-entry mask saved above.
+                if crate::flag("PI3_IPITRACE") && bus.ncores > 1 {
+                    let c = bus.pe();
+                    eprintln!("IPIDLV c={} n={} pc=0x{:x} src=0x{:x} daif=0x{:x} line={} el={}",
+                        c, self.n, cpu.pc, bus.mailbox_src_for(c), self.saved_daif,
+                        bus.delivery_line() as u8, cpu.cur_el);
+                }
                 // M76s delivery-source trace (DMATRACE-gated + dma_trace
                 // armed): proves DMA/sdhost IRQs deliver (vs latch but
                 // never deliver). Zero-cost otherwise.
@@ -942,6 +952,11 @@ impl Runner4 {
                 let r = &mut self.runners[c];
                 let cpu = &mut self.cpus[c];
                 let before = r.n;
+                if crate::flag("PI3_IPITRACE") {
+                    eprintln!("IPICHUNK c={} n={} pc=0x{:x} daif=0x{:x} src=0x{:x} gate=0x{:x} line={}",
+                        c, self.n, cpu.pc, cpu.daif, self.bus.mailbox_src_for(c),
+                        self.bus.local_mbox_ctl_for(c), self.bus.delivery_line() as u8);
+                }
                 r.run_to(cpu, &mut self.bus, before + m);
                 self.n += r.n - before;
                 if let Some(f) = r.fault.take() {

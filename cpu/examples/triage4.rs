@@ -126,9 +126,10 @@ fn main() {
     r4.run_to(budget);
     // Same first line shape as `triage.rs`, so the 20M pin checker reads
     // core 0's trajectory from this binary unchanged.
-    println!("triage\tn={} pc=0x{:x} x0=0x{:x} fault={} console={:?}",
+    println!("triage\tn={} pc=0x{:x} x0=0x{:x} fault={} conlen={} console={:?}",
         r4.n, r4.cpus[0].pc, r4.cpus[0].x[0],
         r4.fault_string().unwrap_or_else(|| "null".into()),
+        r4.bus.console.len(),
         esc(&r4.bus.console));
     for c in 0..4 {
         println!("core{}\tn={} pc=0x{:x} x0=0x{:x} sp=0x{:x} mpidr={} started={} fault={}",
@@ -141,6 +142,7 @@ fn main() {
     for m in ["Booting Linux on physical CPU", "Bringing up secondary CPUs",
               "Booted secondary processor", "failed to come online",
               "Brought up 1 node", "SMP: Total of", "Run /bin/init",
+              "Run /bin/sh as init process",
               "VFS: Mounted root", "Please press Enter", "~ #", "Kernel panic"] {
         println!("marker\t{:<28} {}", m, c.matches(m).count());
     }

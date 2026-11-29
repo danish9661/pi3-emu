@@ -36,6 +36,7 @@ fn flags() -> u64 {
             "PI3_KTAIL", "PI3_MMIOTRACE", "PI3_PERMTRACE", "PI3_SVCTRACE",
             "PI3_THERMTRACE", "PI3_TIMERTRACE", "PI3_TLBAUDIT", "PI3_PTW",
             "PI3_POISON", "PI3_JITTRACE", "SDTRACE", "USBTRACE", "WWATCH", "PI3_VAWATCH", "PI3_DMAWATCH",
+            "PI3_IPITRACE",
         ];
         let mut mask = 0u64;
         for (i, k) in names.iter().enumerate() {
@@ -83,7 +84,7 @@ fn flag(name: &str) -> bool {
         "PI3_KTAIL", "PI3_MMIOTRACE", "PI3_PERMTRACE", "PI3_SVCTRACE",
         "PI3_THERMTRACE", "PI3_TIMERTRACE", "PI3_TLBAUDIT", "PI3_PTW",
         "PI3_POISON", "PI3_JITTRACE", "SDTRACE", "USBTRACE", "WWATCH",
-        "PI3_VAWATCH", "PI3_DMAWATCH",
+        "PI3_VAWATCH", "PI3_DMAWATCH", "PI3_IPITRACE",
     ];
     // Constant-folded when `name` is a literal: the compiler reduces the
     // index loop at compile time, so the runtime cost is one atomic load.
@@ -5471,6 +5472,10 @@ impl Bus {
                         eprintln!("LOCALRD off=0x{:x} val=0x{:x} legacy={} cntp={} core={}",
                             off, v & mask(size), self.legacy_line() as u8, self.cntp_line_for(c) as u8, c);
                     }
+                    if flag("PI3_IPITRACE") && self.ncores > 1 {
+                        eprintln!("IPIRD c={} val=0x{:x} src=0x{:x} n={} pc=0x{:x}",
+                            c, v & mask(size), self.mailbox_src_for(c), self.exc_n, self.cpu_pc);
+                    }
                     return Ok(v & mask(size));
                 }
                 if off >= 0x70 && off < 0x80 && (off - 0x70) % 4 == 0 && self.ncores > 1 {
@@ -5491,12 +5496,20 @@ impl Bus {
                     let c = ((off - 0x50) / 4) as usize;
                     return Ok(self.local_mbox_ctl_for(c) as u64 & mask(size));
                 }
-                if self.ncores > 1 && off >= 0x80 && off < 0x90 && (off - 0x80) % 4 == 0 {
+                // S3 IPI FIX: the four cores' mailboxes live at SET 0x80..
+                // 0xbf and CLR 0xc0..0xff (16-byte core stride, 4-byte
+                // mailbox stride — upstream `irq-bcm2836.c` writes
+                // `LOCAL_MAILBOX0_SET0 + 16 * cpu`). The old bounds
+                // stopped at 0x90/0xd0, so secondaries' IPIs were silently
+                // absorbed by the `return Ok(0)` below: `stop_machine()`
+                // waited forever for an IPI no core ever saw. Core 0's
+                // offsets are unchanged (single-core pins byte-identical).
+                if self.ncores > 1 && off >= 0x80 && off < 0xc0 && (off - 0x80) % 4 == 0 {
                     let c = ((off - 0x80) / 16) as usize;
                     let m = ((off - 0x80) % 16 / 4) as usize;
                     return Ok(self.local_mailbox_bank[c][m] as u64 & mask(size));
                 }
-                if self.ncores > 1 && off >= 0xc0 && off < 0xd0 && (off - 0xc0) % 4 == 0 {
+                if self.ncores > 1 && off >= 0xc0 && off < 0x100 && (off - 0xc0) % 4 == 0 {
                     let c = ((off - 0xc0) / 16) as usize;
                     let m = ((off - 0xc0) % 16 / 4) as usize;
                     return Ok(self.local_mailbox_bank[c][m] as u64 & mask(size));
@@ -6569,6 +6582,9 @@ impl Bus {
             if Self::is_page(addr, size, LOCAL_BASE) {
                 let off = addr - LOCAL_BASE;
                 let v = (val & mask(size)) as u32;
+                if flag("PI3_IPITRACE") && self.ncores > 1 && off >= 0x40 && off < 0x100 {
+                    eprintln!("IPIWR off=0x{:x} v=0x{:x} n={} pc=0x{:x}", off, v, self.exc_n, self.cpu_pc);
+                }
                 if off == 0x0c {
                     self.local_gpu_routing = v;
                 } else if off >= 0x40 && off < 0x50 && (off - 0x40) % 4 == 0 {
@@ -6579,17 +6595,27 @@ impl Bus {
                     let c = ((off - 0x50) / 4) as usize;
                     if c == self.pe() { self.set_blmbox(v); }
                     else { self.local_mbox_ctl_bank[c] = v; }
-                } else if self.ncores > 1 && off >= 0x80 && off < 0x90 && (off - 0x80) % 4 == 0 {
+                    if flag("PI3_IPITRACE") && self.ncores > 1 {
+                        eprintln!("IPIGATE c={} v=0x{:x} n={} pc=0x{:x}", c, v, self.exc_n, self.cpu_pc);
+                    }
+                } else if self.ncores > 1 && off >= 0x80 && off < 0xc0 && (off - 0x80) % 4 == 0 {
                     // MAILBOXn_SET<m>: OR the written bits in (a 0 write
                     // is a no-op — real hardware ignores zero bits).
+                    // Bounds cover all four cores (see the read arm).
                     let c = ((off - 0x80) / 16) as usize;
                     let m = ((off - 0x80) % 16 / 4) as usize;
                     self.local_mailbox_bank[c][m] |= v;
-                } else if self.ncores > 1 && off >= 0xc0 && off < 0xd0 && (off - 0xc0) % 4 == 0 {
+                    if flag("PI3_IPITRACE") {
+                        eprintln!("IPISET c={} m={} v=0x{:x} n={} pc=0x{:x}", c, m, v, self.exc_n, self.cpu_pc);
+                    }
+                } else if self.ncores > 1 && off >= 0xc0 && off < 0x100 && (off - 0xc0) % 4 == 0 {
                     // MAILBOXn_CLR<m>: read-and-W1C (write 1 clears).
                     let c = ((off - 0xc0) / 16) as usize;
                     let m = ((off - 0xc0) % 16 / 4) as usize;
                     self.local_mailbox_bank[c][m] &= !v;
+                    if flag("PI3_IPITRACE") {
+                        eprintln!("IPICLR c={} m={} v=0x{:x} n={} pc=0x{:x}", c, m, v, self.exc_n, self.cpu_pc);
+                    }
                 }
             }
             return Ok(()); // unmodeled cells absorb writes, like the facade
