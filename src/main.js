@@ -21,6 +21,10 @@ const FB_ADDR = 0x200000; // allocated framebuffer inside guest RAM
 
 const LINUX_MODE = 'linux';
 const PI_LINUX_MODE = 'pi-linux';
+// M131 opt-in four-core Linux: same real kernel8.img, but a PiEmu4 session
+// (4 Cpus + one shared Bus/RAM, real spin-table release). The single-core
+// PI_LINUX_MODE above is left byte-identical; qemu-wasm `linux` is untouched.
+const PI_LINUX_SMP_MODE = 'pi-linux-smp';
 const SMP_MODE = 'smp';
 const CLOCK_MODE = 'clock';
 const GPIO_MODE = 'gpio';
@@ -98,6 +102,9 @@ const piPctEl = document.getElementById('piPct');
 const piBarFillEl = document.getElementById('piBarFill');
 const piMipsEl = document.getElementById('piMips');
 const piIpsEl = document.getElementById('piIps');
+const piCoreLineEl = document.getElementById('piCoreLine');
+const piCoresEl = document.getElementById('piCores');
+const piSmpHintEl = document.getElementById('piSmpHint');
 const hint = document.getElementById('hint');
 const gpioPanel = document.getElementById('gpiopanel');
 const fbCanvas = document.getElementById('fbscreen');
@@ -152,6 +159,11 @@ const downloadCard = (buf, name) => {
 // ---- pi-cpu wasm core (built by build.sh into public/pi_cpu/) ----
 let PiEmu = null;
 let PiSmp = null;
+// PiEmu4 is built into the same wasm bundle (cpu/src/wasm.rs). It is a
+// SEPARATE type: its exact exported surface is load_linux/set_slice/
+// set_vt_ips/set_quiet/set_smp_bootargs/run/take_console/insns/pc/state/
+// fault only — no save_snapshot, no push_key, no wall_tick/pwm/JIT.
+let PiEmu4 = null;
 async function loadCore() {
   if (PiEmu) return;
   const base = (import.meta.env && import.meta.env.BASE_URL) || './';
@@ -160,6 +172,7 @@ async function loadCore() {
   await mod.default();
   PiEmu = mod.PiEmu;
   PiSmp = mod.PiSmp;
+  PiEmu4 = mod.PiEmu4 || null;
   // wasm-JIT host functions + linear memory for src/jit-glue.js.
   // Generated blocks call the core's raw helpers via `call_indirect` through
   // the published funcref table (__pi3FunTable). The wasm-bindgen wrappers
@@ -217,6 +230,12 @@ let consoleTail = ''; // rolling window so `~ #` split across slices still match
 // 99% so the panel never claims completion early.
 let piShellReady = false;
 let piRate = { insns: 0, ms: 0, ips: 0 }; // wall-clock insns/sec sampler
+// pi-linux-smp session state. Everything is feature-detected off PiEmu4's
+// REAL API — the wasm build has no snapshot/key exports on that type yet.
+let smpStartedAnnounced = false;
+let smpSnapReady = false;
+let smpSnapNote = '';
+let smpKeyWarned = false;
 const textDec = new TextDecoder();
 
 function enablePostBootJit(reason) {
@@ -327,11 +346,53 @@ function piBootStage(n) {
   return { stage, pct: Math.max(0, Math.min(99, pct)) };
 }
 
+// Four-core boot reaches the prompt later in GLOBAL instructions (all cores
+// share the budget; native `triage4` sees `~ #` around 8e9). Same rule as
+// the single-core panel: every stage is derived from insns, and only the
+// final `shell ready` transition requires the real `~ #` console prompt.
+const PI_SMP_BOOT_ANCHORS = [
+  { n: 0, pct: 0 },
+  { n: 20e6, pct: 5 },
+  { n: 2.4e9, pct: 60 },
+  { n: 6e9, pct: 85 },
+  { n: 8e9, pct: 99 },
+];
+function piSmpBootStage(n) {
+  let pct = 99;
+  for (let i = 1; i < PI_SMP_BOOT_ANCHORS.length; i++) {
+    const a = PI_SMP_BOOT_ANCHORS[i - 1], b = PI_SMP_BOOT_ANCHORS[i];
+    if (n <= b.n) {
+      const f = n <= a.n ? 0 : (n - a.n) / (b.n - a.n);
+      pct = a.pct + Math.max(0, Math.min(1, f)) * (b.pct - a.pct);
+      break;
+    }
+  }
+  let stage;
+  if (n < 1e6) stage = 'kernel entry';
+  else if (n < 20e6) stage = 'early boot';
+  else if (n < 2.4e9) stage = 'initcalls (phase ' +
+    Math.min(9, 1 + Math.floor((n - 20e6) / 400e6)) + ')';
+  else if (n < 6e9) stage = 'secondary CPUs / initcalls';
+  else stage = 'userspace (awaiting prompt)';
+  return { stage, pct: Math.max(0, Math.min(99, pct)) };
+}
+
 function updatePiProgress(mips) {
   if (!piLinuxInfo) return;
-  if (mode !== PI_LINUX_MODE || !pi) { piLinuxInfo.hidden = true; return; }
+  const isSmp = mode === PI_LINUX_SMP_MODE;
+  if (!pi || (mode !== PI_LINUX_MODE && !isSmp)) { piLinuxInfo.hidden = true; return; }
   piLinuxInfo.hidden = false;
-  const info = piBootStage(stats.insns);
+  const info = isSmp ? piSmpBootStage(stats.insns) : piBootStage(stats.insns);
+  if (piCoreLineEl) piCoreLineEl.hidden = !isSmp;
+  if (piSmpHintEl) piSmpHintEl.hidden = !isSmp;
+  if (isSmp && piCoresEl) {
+    try {
+      const st = pi.state();
+      let up = 0;
+      for (let c = 0; c < 4; c++) if (st[c]) up++;
+      piCoresEl.textContent = up + '/4 started (c0..c3)';
+    } catch (_) { piCoresEl.textContent = 'state unavailable'; }
+  }
   const ready = piShellReady;
   const shownPct = ready ? 100 : info.pct;
   if (piStageEl) piStageEl.textContent = ready ? 'shell ready' : info.stage;
@@ -367,7 +428,7 @@ function takeConsole() {
   // the stage/progress display comes from insns (see piBootStage).
   // The wasm JIT arming stays main-thread-only: in worker mode the shim has
   // no jit_enable and the worker keeps the interpreter for the session.
-  if (mode === PI_LINUX_MODE) {
+  if (mode === PI_LINUX_MODE || mode === PI_LINUX_SMP_MODE) {
     consoleTail = (consoleTail + text).slice(-128);
     if (/~ *#/.test(consoleTail)) {
       consoleTail = '';
@@ -468,6 +529,66 @@ function runSliceN(count, n) {
     else stats.insns += total;
   } catch (_) { stats.insns += total; }
   return takeConsole();
+}
+
+// pi-linux-smp batch: same shape as runSliceN (one wasm crossing per frame,
+// one console drain, one insns() read), but PiEmu4 has NO wall_tick/pwm_take
+// — vt_ips is set before load_linux, so the core advances time per insn.
+// Core trajectory: PiEmu4.run(n) chunks at set_slice(4096) per core per
+// super-chunk, so ONE big call executes the same guest points as N separate
+// 4096 calls (proven by the single-core run_to batching in M113).
+function runSliceNSmp(count, n) {
+  const t0 = performance.now();
+  const total = count * n;
+  try {
+    pi.run(total);
+  } catch (e) {
+    lastFault = e;
+    try { lastFaultText = pi.fault() || String(e).slice(0, 120); } catch (_) { lastFaultText = String(e).slice(0, 120); }
+    faultStreak++;
+    try { window.__lastFault = lastFaultText; } catch (_) {}
+  }
+  stats.emuMs += performance.now() - t0;
+  stats.steps += n;
+  try {
+    const ins = pi.insns();
+    if (Number.isFinite(ins)) stats.insns = ins;
+    else stats.insns += total;
+  } catch (_) { stats.insns += total; }
+  // PiEmu4.run() stops early on a core fault but does not THROW; poll the
+  // fault string so faultHalted() can actually stop the rAF loop.
+  try {
+    const f = pi.fault();
+    if (f) {
+      lastFaultText = String(f);
+      faultStreak++;
+      try { window.__lastFault = lastFaultText; } catch (_) {}
+    } else {
+      faultStreak = 0;
+      lastFaultText = null;
+    }
+  } catch (_) {}
+  let out = takeConsole();
+  // Quiet boot (loglevel=1) suppresses the kernel's KERN_INFO SMP marker.
+  // Report it once from execution state instead: state()[0..3] are the
+  // started flags, which the guest itself sets via the spin-table release.
+  if (!smpStartedAnnounced && pi) {
+    try {
+      const st = pi.state();
+      if (st[0] && st[1] && st[2] && st[3]) {
+        smpStartedAnnounced = true;
+        try { window.__pi3SmpOnline = true; } catch (_) {}
+        out += '[pi-linux-smp] SMP: Total of 4 processors activated (spin-table release, from core state)\n';
+      }
+    } catch (_) {}
+  }
+  try {
+    window.__piLinuxSmp = {
+      n: stats.insns, pc: pi.pc(), fault: pi.fault() || null,
+      state: Array.from(pi.state()),
+    };
+  } catch (_) {}
+  return out;
 }
 
 // ---- audio (WebAudio worklet with ScriptProcessor fallback) ----
@@ -621,6 +742,79 @@ async function bootPiLinux() {
     const fs = (f === null || f === undefined) ? 'null' : String(f);
     out += `\n[pi-linux] kernel8.img @0x${entry.toString(16)} — n=${n} pc=0x${pc} fault=${fs} — executing on own core\n`;
     try { window.__piLinux = { n, pc, fault: f === undefined ? null : f }; } catch (_) {}
+  } catch (_) {}
+  updateStats();
+  return out ? draw(out) : undefined;
+}
+
+// M131 four-core Linux on our own core. Deliberately does NOT touch
+// bootPiLinux(): same .data slice table and host tunables, but a fresh
+// PiEmu4 (4 Cpus, one shared 512M Bus) with set_smp_bootargs(true) so the
+// kernel releases CPUs 1..3 from the real DTB spin table.
+async function bootPiLinuxSmp() {
+  await loadCore();
+  if (!PiEmu4) throw new Error('this pi-cpu build has no PiEmu4 export — rebuild with bash build.sh');
+  const resp = await fetch('./linux/qemu-system-aarch64.data');
+  if (!resp.ok) throw new Error('cannot fetch ./linux/qemu-system-aarch64.data');
+  const bytes = new Uint8Array(await resp.arrayBuffer());
+  const DTB_END = 32753, KERN_END = 22505969; // same table as load.js / bootPiLinux
+  const dtb = bytes.slice(0, DTB_END);
+  const kernel = bytes.slice(DTB_END, KERN_END);
+  const initrd = bytes.slice(KERN_END);
+  pi = new PiEmu4();
+  // Same debug/automation handle as the single-core path, plus a typed one.
+  try { window.__pi3Emu = pi; window.__pi3Emu4 = pi; } catch (_) {}
+  pi.set_slice(SLICE_INSNS);
+  pi.set_vt_ips(LINUX_IPS);
+  pi.set_quiet(true); // loglevel=1 — no multi-MB printk DOM churn
+  pi.set_smp_bootargs(true); // drop maxcpus=1 (call BEFORE load_linux)
+  const entry = pi.load_linux(kernel, dtb, initrd);
+  lastWall = performance.now();
+  lastFault = null;
+  lastFaultText = null;
+  faultStreak = 0;
+  gpioBtn = 0;
+  consoleTail = '';
+  piShellReady = false;
+  smpStartedAnnounced = false;
+  smpKeyWarned = false;
+  // Snapshot v3 is NOT exported on PiEmu4 in this build. Feature-detect so
+  // a future core gains the buttons with no UI change; for now hide them
+  // and say why in the status line (see run() below).
+  smpSnapReady = typeof pi.save_snapshot === 'function' &&
+    typeof pi.restore_snapshot === 'function';
+  smpSnapNote = smpSnapReady ? '' :
+    ' — VM Save/Restore unavailable (PiEmu4 has no snapshot export; v3 pending)';
+  if (piSmpHintEl) {
+    const missing = [];
+    if (!smpSnapReady) missing.push('Whole-VM Save/Restore');
+    if (typeof pi.push_key !== 'function') missing.push('key injection');
+    piSmpHintEl.textContent = 'pi-linux-smp uses four pi-cpu cores sharing one 512 MB RAM and the real kernel8.img. ' +
+      'Cores 1..3 are released from the DTB spin table. Four core rows are in the stats line.' +
+      (missing.length ? ' Still waiting on new PiEmu4 exports: ' + missing.join(', ') + '.' : '');
+  }
+  try { window.__lastFault = null; } catch (_) {}
+  // Initial ~2M global insns so the first paint shows a live core (same
+  // shape as bootPiLinux's 500 x 4096 budget).
+  let out = '';
+  for (let i = 0; i < 500; i++) {
+    out += runSliceNSmp(SLICE_INSNS, 1);
+    if (faultHalted()) break;
+    try {
+      const n = pi.insns();
+      if (Number.isFinite(n) && n >= 2000000) break;
+    } catch (_) { break; }
+  }
+  try {
+    const n = pi.insns();
+    const pc = (pi.pc() >>> 0).toString(16);
+    let f = null;
+    try { f = pi.fault(); } catch (_) { f = null; }
+    const fs = (f === null || f === undefined) ? 'null' : String(f);
+    const st = Array.from(pi.state());
+    out += `\n[pi-linux-smp] kernel8.img @0x${entry.toString(16)} — ` +
+      `n=${n} pc=0x${pc} fault=${fs} — 4 cores requested via DTB spin table\n`;
+    try { window.__piLinuxSmp = { n, pc, fault: f, state: st }; } catch (_) {}
   } catch (_) {}
   updateStats();
   return out ? draw(out) : undefined;
@@ -844,7 +1038,7 @@ function updateStats() {
   // Wall-clock insns/sec for the progress line (the MIPS above is engine
   // time throughput). Sampled only on throttled stats ticks; a restored
   // snapshot reseeds piRate so the insn jump is not read as a speed spike.
-  if (mode === PI_LINUX_MODE && piRate.ms > 0) {
+  if ((mode === PI_LINUX_MODE || mode === PI_LINUX_SMP_MODE) && piRate.ms > 0) {
     const dt = (nowMs - piRate.ms) / 1000;
     const din = stats.insns - piRate.insns;
     if (dt > 0 && din > 0) piRate.ips = din / dt;
@@ -863,6 +1057,25 @@ function updateStats() {
       const n = smp.insns();
       if (Number.isFinite(n)) stats.insns = n;
     } catch (_) {}
+  } else if (mode === PI_LINUX_SMP_MODE && pi) {
+    // PiEmu4.state() == [started*4, mpidr*4, pc*4, n*4, faultCore+1].
+    // Show all four cores — not just core 0 — plus the shared boot counter.
+    try {
+      const st = pi.state();
+      const up = [];
+      for (let c = 0; c < 4; c++) {
+        const started = st[c] ? 'up' : 'wait';
+        const mpidr = (st[4 + c] >>> 0).toString(16);
+        const pc4 = (st[8 + c] >>> 0).toString(16);
+        const cn = st[12 + c] >>> 0;
+        up.push(st[c] ? c : -1);
+        row += `<span><span class="k">c${c}</span> ${started} mpidr=0x${mpidr} pc=0x${pc4} n=${cn}</span>`;
+      }
+      const faultCore = st[16] || 0;
+      row += `<span><span class="k">online</span> ${up.filter((c) => c >= 0).length}/4` +
+        (faultCore ? ` · fault core ${faultCore - 1}` : '') + '</span>';
+    } catch (_) { row = '<span>smp state unavailable</span>'; }
+    row += `<span><span class="k">boot</span> ${(stats.insns / 1e6).toFixed(1)}M insns / ${stats.chars} chars</span>`;
   } else if (pi) {
     let pc = 0, sp = 0;
     try { pc = pi.pc() >>> 0; } catch (_) {}
@@ -899,7 +1112,7 @@ function updateStats() {
     `<span><span class="k">emu</span> ${stats.emuMs.toFixed(2)}ms</span>` +
     `<span><span class="k">wall</span> ${wall.toFixed(2)}s</span>` +
     `<span><span class="k">chars</span> ${stats.chars}</span>`;
-  if (mode === PI_LINUX_MODE) updatePiProgress(mips);
+  if (mode === PI_LINUX_MODE || mode === PI_LINUX_SMP_MODE) updatePiProgress(mips);
   else if (piLinuxInfo) piLinuxInfo.hidden = true;
 }
 
@@ -1119,10 +1332,12 @@ let piLinuxFrameNo = 0;
 function irqRun() {
   let out = '';
   const frame = () => {
-    if (mode !== IRQ_MODE && mode !== LIRQ_MODE && mode !== UPY_MODE && mode !== 'rpikernel' && mode !== PI_LINUX_MODE) return;
+    if (mode !== IRQ_MODE && mode !== LIRQ_MODE && mode !== UPY_MODE && mode !== 'rpikernel' &&
+        mode !== PI_LINUX_MODE && mode !== PI_LINUX_SMP_MODE) return;
     const t0 = performance.now();
-    const budgetMs = (mode === PI_LINUX_MODE) ? PI_LINUX_FRAME_MS : 16;
-    if (mode === PI_LINUX_MODE) {
+    const isLinux = mode === PI_LINUX_MODE || mode === PI_LINUX_SMP_MODE;
+    const budgetMs = isLinux ? PI_LINUX_FRAME_MS : 16;
+    if (isLinux) {
       // M72 batched pi-linux loop: one runSliceN call per frame
       // (≈110 ms of 4K slices), one draw + one stats update.
       // Per-frame wasm crossings collapse from ~30 (slice+console+
@@ -1132,7 +1347,9 @@ function irqRun() {
       // M113: runSliceN is now a single pi.run crossing (run_to chunks
       // internally at 4K with identical trajectory); 256 slices/frame
       // ≈ 1M insns ≈ 48ms engine @21MIPS + overhead per rAF tick.
-      out += runSliceN(SLICE_INSNS, PI_LINUX_SLICES_PER_FRAME);
+      out += (mode === PI_LINUX_SMP_MODE)
+        ? runSliceNSmp(SLICE_INSNS, PI_LINUX_SLICES_PER_FRAME)
+        : runSliceN(SLICE_INSNS, PI_LINUX_SLICES_PER_FRAME);
       draw(out);
       out = '';
       if ((piLinuxFrameNo++ & 7) === 0) updateStats();
@@ -1247,18 +1464,38 @@ function guestKey(code) {
   return runUntilIdle();
 }
 
+// One key path for the rAF-driven guests. PiEmu4 does NOT export push_key
+// yet (checked against pi_cpu.d.ts / cpu/src/wasm.rs), so SMP accepts the
+// keystroke without a fault but cannot deliver it into the guest PL011.
+// Feature-detect: if a future PiEmu4 gains push_key this just starts working.
+function pushKey(c) {
+  if (!pi) return false;
+  if (typeof pi.push_key !== 'function') {
+    if (mode === PI_LINUX_SMP_MODE && !smpKeyWarned) {
+      smpKeyWarned = true;
+      setStatus('pi-linux-smp: keyboard input needs a PiEmu4.push_key export (not in this build) — shell prompt is still reachable');
+    }
+    return false;
+  }
+  try { pi.push_key(c); return true; } catch (_) { return false; }
+}
+function isRafKeyMode() {
+  return mode === IRQ_MODE || mode === LIRQ_MODE || mode === UPY_MODE ||
+    mode === 'rpikernel' || mode === PI_LINUX_MODE || mode === PI_LINUX_SMP_MODE;
+}
+
 function handleKey(e) {
   if (!pi || runBtn.disabled) return;
   // M70 copyable terminal: never hijack browser shortcuts (Ctrl/⌘+C/X/V/A).
   // Before this, Ctrl+C arrived here as e.key==='c' and hit preventDefault()
   // below, so the browser copy never fired and the log felt uncopyable.
   if (e.ctrlKey || e.metaKey) return;
-  if (mode === IRQ_MODE || mode === LIRQ_MODE || mode === UPY_MODE || mode === 'rpikernel' || mode === PI_LINUX_MODE) {
+  if (isRafKeyMode()) {
     // Continuous rAF loop picks the key up at the next slice.
     const c = e.key.length === 1 ? e.key.charCodeAt(0) : e.key === 'Enter' ? 13 : 0;
     if (!c) return;
     e.preventDefault();
-    try { pi.push_key(c); } catch (_) {}
+    pushKey(c);
     return;
   }
   if (mode === SMP_MODE || mode === FB_MODE) return;
@@ -1279,9 +1516,9 @@ function handleKey(e) {
 // On-screen keyboard: feed the same guestKey path as physical keys.
 function tapKeys(btn) {
   if (!pi || runBtn.disabled) return;
-  if (mode === IRQ_MODE || mode === LIRQ_MODE || mode === UPY_MODE || mode === 'rpikernel' || mode === PI_LINUX_MODE) {
+  if (isRafKeyMode()) {
     const action = btn.dataset.action;
-    const push = (c) => { try { pi.push_key(c); } catch (_) {} };
+    const push = (c) => { pushKey(c); };
     if (action === 'enter') {
       push(13);
     } else if (action === 'bs') {
@@ -1337,6 +1574,10 @@ async function run() {
   postBootJit = false;
   consoleTail = '';
   piShellReady = false;
+  smpStartedAnnounced = false;
+  smpSnapReady = false;
+  smpSnapNote = '';
+  smpKeyWarned = false;
   piRate = { insns: 0, ms: 0, ips: 0 };
   if (piLinuxInfo) piLinuxInfo.hidden = true;
   try { window.__pi3PostBootJit = false; window.__pi3ShellReady = false; } catch (_) {}
@@ -1534,6 +1775,35 @@ async function run() {
         ? `booted — pi-linux on own core — real kernel8.img executing (worker mode, progress below) — UI stays responsive`
         : `booted — pi-linux on own core — real kernel8.img executing (progress below) — Save/Restore VM skips the cold boot`
       );
+    } else if (sel === PI_LINUX_SMP_MODE) {
+      // Worker mode owns a single PiEmu and has no PiEmu4 path: keep it
+      // single-core, but say so explicitly instead of silently ignoring
+      // the selector. The qemu-wasm `linux` iframe path is untouched.
+      if (WORKER_MODE) {
+        mode = PI_LINUX_MODE; // worker shim / stats / keys stay single-core
+        setStatus('worker mode is single-core only — booting pi-linux without SMP — loading kernel8.img…');
+        await bootPiLinuxWorker();
+        snapbar.hidden = true; // worker owns its own PiEmu
+        irqRunWorker();
+        if (piLinuxInfo) piLinuxInfo.hidden = false;
+        if (piCoreLineEl) piCoreLineEl.hidden = true;
+        if (piSmpHintEl) piSmpHintEl.hidden = true;
+        setStatus('booted — pi-linux (worker mode, SINGLE CORE; pi-linux-smp ignored) — no Save/Restore VM in worker mode');
+      } else {
+        mode = PI_LINUX_SMP_MODE;
+        await bootPiLinuxSmp();
+        // PiEmu4 has no snapshot API in this build (checked in boot): hide
+        // the whole-VM panel and say why in the status line.
+        snapbar.hidden = !smpSnapReady;
+        irqRun(); // same batched rAF loop as pi-linux, 4096-insn chunks
+        if (piLinuxInfo) piLinuxInfo.hidden = false;
+        if (piCoreLineEl) piCoreLineEl.hidden = false;
+        if (piSmpHintEl) piSmpHintEl.hidden = false;
+        updatePiProgress(stats.emuMs > 0
+          ? (stats.insns / stats.emuMs / 1000).toFixed(2) : '—');
+        setStatus(`booted — pi-linux-smp — real kernel8.img on 4 pi-cpu cores ` +
+          `(spin-table release, stats below)${smpSnapNote}`);
+      }
     } else {
       mode = 'single';
       const name = PROGRAMS[sel] || PROGRAMS.shell;
@@ -1642,18 +1912,39 @@ try {
 
 // Whole-VM snapshot buttons (pi-linux only). Restore skips the cold boot;
 // the status line labels the session as RESTORED, never as a cold boot.
+// pi-linux-smp participates ONLY if the core actually exports the snapshot
+// API on PiEmu4 (it does not in this build — see bootPiLinuxSmp's note).
+function linuxSnapReady() {
+  return !!pi && (mode === PI_LINUX_MODE || mode === PI_LINUX_SMP_MODE) &&
+    typeof pi.save_snapshot === 'function' &&
+    typeof pi.restore_snapshot === 'function';
+}
+function linuxSnapKey() {
+  return mode === PI_LINUX_SMP_MODE ? 'pi-linux-smp-shell' : 'pi-linux-shell';
+}
 try {
   document.getElementById('saveSnap').addEventListener('click', async () => {
     try {
-      if (!pi || mode !== PI_LINUX_MODE) { setStatus('run pi-linux first'); return; }
+      if (!linuxSnapReady()) {
+        setStatus(mode === PI_LINUX_SMP_MODE
+          ? 'Save VM unavailable: PiEmu4 has no snapshot export (snapshot v3 pending)'
+          : 'run pi-linux first');
+        return;
+      }
       const blob = pi.save_snapshot();
-      await globalThis.Pi3Snap.save('pi-linux-shell', blob);
+      await globalThis.Pi3Snap.save(linuxSnapKey(), blob);
       setStatus(`saved VM snapshot (${blob.length} bytes) — Restore VM skips the cold boot`);
     } catch (e) { setStatus('Save VM failed: ' + (e && e.message || e)); }
   });
   document.getElementById('loadSnap').addEventListener('click', async () => {
     try {
-      const blob = await globalThis.Pi3Snap.load('pi-linux-shell');
+      if (!linuxSnapReady()) {
+        setStatus(mode === PI_LINUX_SMP_MODE
+          ? 'Restore VM unavailable: PiEmu4 has no snapshot export (snapshot v3 pending)'
+          : 'run pi-linux first');
+        return;
+      }
+      const blob = await globalThis.Pi3Snap.load(linuxSnapKey());
       if (!blob) { setStatus('no VM snapshot saved yet'); return; }
       pi.restore_snapshot(blob);
       stats.insns = Number(pi.insns());
@@ -1673,7 +1964,7 @@ try {
     } catch (e) { setStatus('Restore VM failed: ' + (e && e.message || e)); }
   });
   document.getElementById('resetSnap').addEventListener('click', async () => {
-    try { await globalThis.Pi3Snap.clear('pi-linux-shell'); } catch (_) {}
+    try { await globalThis.Pi3Snap.clear(linuxSnapKey()); } catch (_) {}
     setStatus('VM snapshot forgotten');
   });
 } catch (_) {}

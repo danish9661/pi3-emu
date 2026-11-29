@@ -13,23 +13,27 @@
 //! ---------------------------------------------------------------
 //! ```text
 //!  0..8    MAGIC = "PI3SNAP1"
-//!  8..12   VERSION u32 (currently 2)
+//!  8..12   VERSION u32 (currently 3)
 //! 12..20   guest_insns u64      (Runner::n  -- also used by info())
 //! 20..28   vt_us       u64      (Bus::vt_us -- also used by info())
 //! 28..32   ram_len     u32      (Bus::mem.len(), always explicit u32)
 //! 32..40   total_len   u64      (whole blob length; early truncation check)
 //! 40..48   fingerprint u64      (FNV-1a of kernel ‖ DTB ‖ initrd ‖ RAM size
 //!                                ‖ virtual-time IPS ‖ quiet flag ‖ format
-//!                                version; see build_fingerprint). Restoring
-//!                                a blob from a DIFFERENT kernel/build is
-//!                                rejected with a clear error instead of
-//!                                resuming a half-compatible guest.
+//!                                version ‖ core count; see build_fingerprint).
+//!                                Restoring a blob from a DIFFERENT kernel/
+//!                                build/core count is rejected with a clear
+//!                                error instead of a half-compatible guest.
 //! 48..     sections: [ tag u32 | len u32 | payload          ]
-//!                    tag 1 = CPU, 2 = BUS, 3 = RAM, 4 = RUNNER
+//!                    tag 1 = CPU, 2 = BUS, 3 = RAM, 4 = RUNNER,
+//!                    tag 5 = CORES (v3, 4-core sessions only)
 //! ```
-//! v1 blobs (no fingerprint field) are rejected by the version check — a
+//! v1/v2 blobs are rejected by the version check (v1 had no fingerprint;
+//! v2 had no per-core state and no core count in the fingerprint) — a
 //! snapshot taken against an older core/kernel legitimately cannot be
-//! restored into this build.
+//! restored into this build. The four v2 sections keep their EXACT v2 byte
+//! layout: a v3 single-core blob is those four sections plus the version
+//! bump; a 4-core blob appends S_CORES after them.
 //! RAM is SPARSE: only non-zero 4 KiB pages are stored, as
 //! `[ page_count u32 | (page_index u32 | 4096 bytes) * count ]`. A 512 MB
 //! Linux RAM image therefore produces ~30-60 MB, and neither save nor
@@ -51,21 +55,24 @@
 //! * `AF` permission checking is not enabled in the core; nothing to do
 //!   here. Everything else in Cpu/Bus is carried verbatim.
 
-use crate::runner::Runner;
+use crate::runner::{Runner, Runner4};
 use crate::{Bus, Cpu, Fault};
 
 pub const MAGIC: &[u8; 8] = b"PI3SNAP1";
-/// Bumped from 1 when the fingerprint field was added (v1 snapshots have no
-/// way to prove they match the current kernel/build, so they reject cleanly).
-pub const VERSION: u32 = 2;
+/// v2 -> v3: added the S_CORES section (all four CPUs, their Runners and the
+/// per-core banked Bus state) and mixed the core count into the fingerprint.
+/// Old blobs reject cleanly; no attempt is made to reinterpret v2 bytes.
+pub const VERSION: u32 = 3;
 const HEADER_LEN: usize = 48;
 const PAGE: usize = 4096;
 
 /// FNV-1a over the pieces that determine whether a saved VM still matches
 /// the binary the host is about to run it under. The kernel blob dominates,
-/// but DTB (bootargs/cmdline live there), initrd/rootfs, RAM size, IPS and
-/// quiet mode all change guest-visible state too. `VERSION` is mixed in so a
-/// future layout change cannot collide with this one.
+/// but DTB (bootargs/cmdline live there), initrd/rootfs, RAM size, IPS,
+/// quiet mode AND core count all change guest-visible state too. `VERSION`
+/// is mixed in so a future layout change cannot collide with this one, and
+/// `ncores` keeps a 4-core snapshot out of a single-core session (and vice
+/// versa) even if the version bytes are patched.
 pub fn build_fingerprint(
     kernel: &[u8],
     dtb: &[u8],
@@ -73,6 +80,7 @@ pub fn build_fingerprint(
     ram_size: u64,
     ips: u64,
     quiet: bool,
+    ncores: u32,
 ) -> u64 {
     fn add(h: &mut u64, bytes: &[u8]) {
         for &b in bytes {
@@ -82,6 +90,7 @@ pub fn build_fingerprint(
     let mut h = 0xcbf2_9ce4_8422_2325u64;
     add(&mut h, b"pi3-linux-snapshot");
     add(&mut h, &VERSION.to_le_bytes());
+    add(&mut h, &ncores.to_le_bytes());
     for part in [kernel, dtb, initrd] {
         add(&mut h, &(part.len() as u64).to_le_bytes());
         add(&mut h, part);
@@ -105,6 +114,10 @@ const S_CPU: u32 = 1;
 const S_BUS: u32 = 2;
 const S_RAM: u32 = 3;
 const S_RUN: u32 = 4;
+/// v3: all four CPUs + per-core Runner and banked Bus state. Present ONLY
+/// in 4-core (`PiEmu4` / `Runner4`) blobs; a single-core v3 blob is exactly
+/// the four v2 sections with a v3 header.
+const S_CORES: u32 = 5;
 
 // Hostile-blob caps. A real Linux snapshot has ~4 MB of SD disk, a few KB
 // of FIFOs and ~30-60 MB of sparse RAM; these are generous but bounded.
@@ -926,7 +939,9 @@ fn parse_fault(s: &str) -> Option<Fault> {
     None
 }
 
-fn get_runner(r: &mut R, runner: &mut Runner) -> Result<(), &'static str> {
+/// Read one Runner's fields WITHOUT checking section length — used by both
+/// the standalone S_RUN section and each core's record inside S_CORES.
+fn get_runner_fields(r: &mut R, runner: &mut Runner) {
     runner.budget = r.u64();
     runner.slice = r.u64();
     runner.press1 = r.u64();
@@ -936,7 +951,10 @@ fn get_runner(r: &mut R, runner: &mut Runner) -> Result<(), &'static str> {
     runner.keyat = r.u64();
     runner.key_done = r.boolean();
     let nkeys = r.u32() as usize;
-    if nkeys > CAP_ITEMS { return Err("snapshot key schedule too large"); }
+    if nkeys > CAP_ITEMS {
+        if r.err.is_none() { r.err = Some("snapshot key schedule too large"); }
+        return;
+    }
     runner.keys.clear();
     for _ in 0..nkeys { runner.keys.push((r.u64(), r.u8())); }
     runner.n = r.u64();
@@ -963,6 +981,166 @@ fn get_runner(r: &mut R, runner: &mut Runner) -> Result<(), &'static str> {
     { runner.jit = None; runner.jit_boundary = false; }
     #[cfg(target_arch = "wasm32")]
     { runner.wasm_jit_reset(); }
+}
+
+fn get_runner(r: &mut R, runner: &mut Runner) -> Result<(), &'static str> {
+    get_runner_fields(r, runner);
+    r.finish()
+}
+
+// ---------------------------------------------------------------------------
+// v3 S_CORES: four CPUs, four Runners, per-core banked Bus state
+// ---------------------------------------------------------------------------
+
+/// Serialize the multi-core additions. The four v2 sections still describe
+/// core 0 / the active-core scalar view, so the legacy layout is untouched;
+/// everything that only exists per core lives here. All arrays are emitted
+/// at a fixed width (no unchecked allocation on restore).
+fn put_cores(w: &mut Vec<u8>, r4: &Runner4) {
+    let b = &r4.bus;
+    w.p_u32(b.ncores as u32);
+    w.p_u32(b.active_core as u32);
+    w.p_u64(r4.n);
+    w.p_u64(r4.budget);
+    w.p_u64(r4.slice);
+    w.p_bools(&r4.started);
+    match r4.fault {
+        Some((c, ref f)) => { w.p_u32((c + 1) as u32); w.p_bool(true); w.p_str(&format!("{:?}", f)); }
+        None => { w.p_u32(0); w.p_bool(false); }
+    }
+    w.p_bool(b.linux_smp_bootargs);
+    w.p_str(&b.bootargs_text);
+    for c in 0..4 {
+        let cpu = &r4.cpus[c];
+        w.p_u8(cpu.core_id);
+        w.p_u64(cpu.mpidr);
+        put_cpu(w, cpu);
+        put_runner(w, &r4.runners[c]);
+        // MMU + TLB (injective raw-VPN/generation tags; PA and AP).
+        w.p_u64(b.mmu_sctlr_bank[c]);
+        w.p_u64(b.mmu_tcr_bank[c]);
+        w.p_u64(b.mmu_ttbr0_bank[c]);
+        w.p_u64(b.mmu_ttbr1_bank[c]);
+        w.p_u64(b.mmu_mair_bank[c]);
+        w.p_u64(b.par_el1_bank[c]);
+        w.p_bool(b.mmu_loose_bank[c]);
+        w.p_u64s(&b.tlb_tag_bank[c]);
+        w.p_u64s(&b.tlb_tgen_bank[c]);
+        w.p_u64s(&b.tlb_pa_bank[c]);
+        w.p_bytes(&b.tlb_ap_bank[c]);
+        w.p_u64(b.tlb_gen_bank[c]);
+        w.p_u8(b.cpu_el_bank[c]);
+        // ARM arch timer (CNTP/CNTV) per core.
+        w.p_u64(b.cntp_cval_bank[c]);
+        w.p_u32(b.cntp_ctl_bank[c]);
+        w.p_bool(b.cntp_istatus_bank[c]);
+        w.p_bool(b.cntp_fired_bank[c]);
+        w.p_u64(b.cntv_cval_bank[c]);
+        w.p_u32(b.cntv_ctl_bank[c]);
+        // BCM2836 local block + IPI mailboxes + host-assisted IRQ_RET.
+        w.p_u32(b.local_timer_ctl_bank[c]);
+        w.p_u32(b.local_mbox_ctl_bank[c]);
+        w.p_u32(b.local_fiq_src_bank[c]);
+        w.p_u32s(&b.local_mailbox_bank[c]);
+        w.p_bool(b.irq_ret_pending_bank[c]);
+        // S3 exclusive monitor (per-core Bus view + invalidation note).
+        w.p_u64(b.excl_watch[c].0);
+        w.p_u64(b.excl_watch[c].1);
+        w.p_bool(b.excl_watch[c].2);
+        w.p_bool(b.excl_invalidated[c]);
+        // wasm micro-TLB (a cache, but emitted at the same width on native
+        // so Node/native and browser blobs are byte-identical in layout).
+        #[cfg(target_arch = "wasm32")]
+        {
+            let u = &b.jit_utlb[c];
+            w.p_u64(u.gen);
+            w.p_u64s(&u.tag);
+            for x in u.delta.iter() { w.p_u64(*x as u64); }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            w.p_u64(0);
+            for _ in 0..128 { w.p_u64(0); }
+            for _ in 0..128 { w.p_u64(0); }
+        }
+    }
+}
+
+fn get_cores(r: &mut R, r4: &mut Runner4) -> Result<(), &'static str> {
+    let ncores = r.u32() as usize;
+    if ncores == 0 || ncores > 4 { return Err("bad snapshot core count"); }
+    let active = r.u32() as usize;
+    if active >= 4 { return Err("bad snapshot active core"); }
+    r4.bus.ncores = ncores;
+    // Direct assignment, NOT set_active_core(): the scalar shims come from
+    // S_BUS and the banks come from this section; switching here would
+    // overwrite one with the other.
+    r4.bus.active_core = active;
+    r4.n = r.u64();
+    r4.budget = r.u64();
+    r4.slice = r.u64();
+    for v in r4.started.iter_mut() { *v = r.boolean(); }
+    let fc = r.u32() as usize;
+    if fc > 4 { return Err("bad snapshot fault core"); }
+    // The presence bool is ALWAYS emitted (even when fault is None), so it
+    // must always be consumed or the following fields shift by one byte.
+    let has_fault = r.boolean();
+    r4.fault = if fc == 0 || !has_fault {
+        None
+    } else {
+        let s = r.string();
+        Some((fc - 1, parse_fault(&s).ok_or("bad snapshot fault")?))
+    };
+    r4.bus.linux_smp_bootargs = r.boolean();
+    r4.bus.bootargs_text = r.string();
+    for c in 0..4 {
+        r4.cpus[c].core_id = r.u8();
+        r4.cpus[c].mpidr = r.u64();
+        get_cpu(r, &mut r4.cpus[c]);
+        get_runner_fields(r, &mut r4.runners[c]);
+        let b = &mut r4.bus;
+        b.mmu_sctlr_bank[c] = r.u64();
+        b.mmu_tcr_bank[c] = r.u64();
+        b.mmu_ttbr0_bank[c] = r.u64();
+        b.mmu_ttbr1_bank[c] = r.u64();
+        b.mmu_mair_bank[c] = r.u64();
+        b.par_el1_bank[c] = r.u64();
+        b.mmu_loose_bank[c] = r.boolean();
+        for v in b.tlb_tag_bank[c].iter_mut() { *v = r.u64(); }
+        for v in b.tlb_tgen_bank[c].iter_mut() { *v = r.u64(); }
+        for v in b.tlb_pa_bank[c].iter_mut() { *v = r.u64(); }
+        for v in b.tlb_ap_bank[c].iter_mut() { *v = r.u8(); }
+        b.tlb_gen_bank[c] = r.u64();
+        b.cpu_el_bank[c] = r.u8();
+        b.cntp_cval_bank[c] = r.u64();
+        b.cntp_ctl_bank[c] = r.u32();
+        b.cntp_istatus_bank[c] = r.boolean();
+        b.cntp_fired_bank[c] = r.boolean();
+        b.cntv_cval_bank[c] = r.u64();
+        b.cntv_ctl_bank[c] = r.u32();
+        b.local_timer_ctl_bank[c] = r.u32();
+        b.local_mbox_ctl_bank[c] = r.u32();
+        b.local_fiq_src_bank[c] = r.u32();
+        for v in b.local_mailbox_bank[c].iter_mut() { *v = r.u32(); }
+        b.irq_ret_pending_bank[c] = r.boolean();
+        b.excl_watch[c].0 = r.u64();
+        b.excl_watch[c].1 = r.u64();
+        b.excl_watch[c].2 = r.boolean();
+        b.excl_invalidated[c] = r.boolean();
+        #[cfg(target_arch = "wasm32")]
+        {
+            let u = &mut b.jit_utlb[c];
+            u.gen = r.u64();
+            for v in u.tag.iter_mut() { *v = r.u64(); }
+            for v in u.delta.iter_mut() { *v = r.u64() as i64; }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = r.u64();
+            for _ in 0..128 { let _ = r.u64(); }
+            for _ in 0..128 { let _ = r.u64(); }
+        }
+    }
     r.finish()
 }
 
@@ -978,10 +1156,9 @@ fn section(tag: u32, payload: Vec<u8>) -> Vec<u8> {
     out
 }
 
-/// Serialize the whole VM into a versioned, length-prefixed blob.
-/// Guest RAM is stored sparsely: only non-zero 4 KiB pages are emitted.
-/// `fingerprint` binds the blob to the exact kernel/DTB/initrd/IPS build it
-/// was taken from (see [`build_fingerprint`]).
+/// Serialize a single-core VM into a v3 blob. The four sections are the
+/// EXACT v2 layout; only the header version/fingerprint changed. 4-core
+/// sessions use [`save4`] instead (v2 blobs reject in both paths).
 pub fn save(cpu: &Cpu, bus: &Bus, runner: &Runner, fingerprint: u64) -> Vec<u8> {
     let mut body = Vec::new();
     body.extend_from_slice(&section(S_CPU, {
@@ -996,17 +1173,45 @@ pub fn save(cpu: &Cpu, bus: &Bus, runner: &Runner, fingerprint: u64) -> Vec<u8> 
     body.extend_from_slice(&section(S_RUN, {
         let mut w = Vec::new(); put_runner(&mut w, runner); w
     }));
+    header(&body, runner.n, bus.vt_us, bus.mem.len(), fingerprint)
+}
 
+/// Serialize a 4-core `Runner4` session: the four v2 sections (core 0 /
+/// active-core view, ONE sparse RAM copy) followed by S_CORES with every
+/// core's registers, Runner and banked Bus state.
+pub fn save4(r4: &Runner4, fingerprint: u64) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&section(S_CPU, {
+        let mut w = Vec::new(); put_cpu(&mut w, &r4.cpus[0]); w
+    }));
+    body.extend_from_slice(&section(S_BUS, {
+        let mut w = Vec::new(); put_bus(&mut w, &r4.bus); w
+    }));
+    body.extend_from_slice(&section(S_RAM, {
+        let mut w = Vec::new(); put_ram(&mut w, &r4.bus); w
+    }));
+    body.extend_from_slice(&section(S_RUN, {
+        let mut w = Vec::new(); put_runner(&mut w, &r4.runners[0]); w
+    }));
+    body.extend_from_slice(&section(S_CORES, {
+        let mut w = Vec::new(); put_cores(&mut w, r4); w
+    }));
+    // Header insns is the GLOBAL count: the runner's resume loop uses r4.n,
+    // restored from S_CORES, so info() stays a cheap liveness readout.
+    header(&body, r4.n, r4.bus.vt_us, r4.bus.mem.len(), fingerprint)
+}
+
+fn header(body: &[u8], insns: u64, vt_us: u64, ram_len: usize, fingerprint: u64) -> Vec<u8> {
     let total = HEADER_LEN + body.len();
     let mut out = Vec::with_capacity(total);
     out.p_bytes(MAGIC);
     out.p_u32(VERSION);
-    out.p_u64(runner.n);
-    out.p_u64(bus.vt_us);
-    out.p_u32(bus.mem.len() as u32);
+    out.p_u64(insns);
+    out.p_u64(vt_us);
+    out.p_u32(ram_len as u32);
     out.p_u64(total as u64);
     out.p_u64(fingerprint);
-    out.p_bytes(&body);
+    out.p_bytes(body);
     out
 }
 
@@ -1027,18 +1232,7 @@ pub fn info(bytes: &[u8]) -> Option<(u64, u64, u32)> {
     Some((insns, vt_us, ram_len))
 }
 
-/// Restore a blob produced by [`save`]. Rejects wrong magic, bad versions,
-/// a build fingerprint mismatch and truncated or malformed sections cleanly
-/// with an `Err`; on error the
-/// supplied state is left partially overwritten (the caller should reload
-/// the guest before continuing, exactly like a failed disk image load).
-pub fn restore(
-    bytes: &[u8],
-    cpu: &mut Cpu,
-    bus: &mut Bus,
-    runner: &mut Runner,
-    expected_fingerprint: u64,
-) -> Result<(), &'static str> {
+fn validate_header(bytes: &[u8], expected_fingerprint: u64) -> Result<(), &'static str> {
     if bytes.len() < HEADER_LEN || &bytes[0..8] != MAGIC {
         return Err("bad snapshot header");
     }
@@ -1051,7 +1245,24 @@ pub fn restore(
     if fingerprint(bytes).ok_or("bad snapshot header")? != expected_fingerprint {
         return Err("snapshot from a different kernel/build");
     }
-    let (_, _, _) = info(bytes).ok_or("bad snapshot header")?;
+    info(bytes).ok_or("bad snapshot header")?;
+    Ok(())
+}
+
+/// Restore a single-core blob produced by [`save`]. A 4-core blob (S_CORES
+/// present) is rejected here with a specific error — use [`restore4`] for
+/// it. Rejects wrong magic, bad versions, a build fingerprint mismatch and
+/// truncated or malformed sections cleanly with an `Err`; on error the
+/// supplied state is left partially overwritten (the caller should reload
+/// the guest before continuing, exactly like a failed disk image load).
+pub fn restore(
+    bytes: &[u8],
+    cpu: &mut Cpu,
+    bus: &mut Bus,
+    runner: &mut Runner,
+    expected_fingerprint: u64,
+) -> Result<(), &'static str> {
+    validate_header(bytes, expected_fingerprint)?;
     let mut r = R::new(&bytes[HEADER_LEN..]);
     let mut seen = 0u32;
     while r.p < r.d.len() && r.err.is_none() {
@@ -1065,12 +1276,49 @@ pub fn restore(
             S_BUS => { get_bus(&mut s, bus); s.finish()?; }
             S_RAM => { get_ram(&mut s, bus)?; s.finish()?; }
             S_RUN => { get_runner(&mut s, runner)?; }
+            S_CORES => return Err("4-core snapshot requires PiEmu4/Restore4"),
             _ => { /* unknown tag: ignore (forward compatibility) */ }
         }
         seen |= 1u32 << tag.min(31);
     }
     r.finish_allow_tail()?;
     let need = (1u32 << S_CPU) | (1u32 << S_BUS) | (1u32 << S_RAM) | (1u32 << S_RUN);
+    if seen & need != need { return Err("snapshot missing a required section"); }
+    Ok(())
+}
+
+/// Restore a 4-core blob produced by [`save4`] into a `Runner4`. Requires
+/// S_CORES; a single-core blob is rejected instead of silently booting only
+/// core 0. All four CPUs, Runners and per-core banks are overwritten, the
+/// sparse RAM is installed exactly once into the shared Bus, and JIT caches
+/// are cleared (see `get_runner_fields`).
+pub fn restore4(
+    bytes: &[u8],
+    r4: &mut Runner4,
+    expected_fingerprint: u64,
+) -> Result<(), &'static str> {
+    validate_header(bytes, expected_fingerprint)?;
+    let mut r = R::new(&bytes[HEADER_LEN..]);
+    let mut seen = 0u32;
+    while r.p < r.d.len() && r.err.is_none() {
+        let tag = r.u32();
+        let len = r.u32() as usize;
+        if len > CAP_BYTES { return Err("snapshot section too large"); }
+        let payload = r.take(len).ok_or("truncated snapshot section")?;
+        let mut s = R::new(payload);
+        match tag {
+            S_CPU => { get_cpu(&mut s, &mut r4.cpus[0]); s.finish()?; }
+            S_BUS => { get_bus(&mut s, &mut r4.bus); s.finish()?; }
+            S_RAM => { get_ram(&mut s, &mut r4.bus)?; s.finish()?; }
+            S_RUN => { get_runner(&mut s, &mut r4.runners[0])?; }
+            S_CORES => { get_cores(&mut s, r4)?; }
+            _ => { /* unknown tag: ignore (forward compatibility) */ }
+        }
+        seen |= 1u32 << tag.min(31);
+    }
+    r.finish_allow_tail()?;
+    let need = (1u32 << S_CPU) | (1u32 << S_BUS) | (1u32 << S_RAM)
+        | (1u32 << S_RUN) | (1u32 << S_CORES);
     if seen & need != need { return Err("snapshot missing a required section"); }
     Ok(())
 }

@@ -331,7 +331,7 @@ impl PiEmu {
         // set_vt_ips(LINUX_IPS) BEFORE load_linux, so this is the real
         // virtual clock rate the guest will see.
         self.snap_fp = crate::snapshot::build_fingerprint(
-            kernel, dtb, initrd, crate::LINUX_RAM_SIZE, vt, quiet,
+            kernel, dtb, initrd, crate::LINUX_RAM_SIZE, vt, quiet, 1,
         );
         self.cpu = Cpu::new(entry);
         self.cpu
@@ -384,6 +384,9 @@ impl PiEmu {
     /// skips the billions of cold-boot guest instructions. The header
     /// carries the fingerprint of the kernel/DTB/initrd this session was
     /// loaded with, so an old/different image cannot be silently resumed.
+    /// FORMAT v3: the four legacy sections keep their v2 byte layout, but
+    /// VERSION is 3 and the fingerprint includes the core count (1 here),
+    /// so all v2 blobs and 4-core blobs reject cleanly.
     pub fn save_snapshot(&self) -> Vec<u8> {
         crate::snapshot::save(&self.cpu, &self.bus, &self.runner, self.snap_fp)
     }
@@ -584,13 +587,16 @@ impl PiSmp {
 #[wasm_bindgen]
 pub struct PiEmu4 {
     inner: crate::runner::Runner4,
+    /// Build fingerprint (includes VERSION 3 and core count 4). Bound at
+    /// load time so a v2 / single-core / different-kernel blob rejects.
+    snap_fp: u64,
 }
 
 #[wasm_bindgen]
 impl PiEmu4 {
     #[wasm_bindgen(constructor)]
     pub fn new() -> PiEmu4 {
-        PiEmu4 { inner: crate::runner::Runner4::new() }
+        PiEmu4 { inner: crate::runner::Runner4::new(), snap_fp: 0 }
     }
 
     /// Load kernel8.img + DTB + initrd (byte slices of the committed .data)
@@ -602,8 +608,13 @@ impl PiEmu4 {
         dtb: &[u8],
         initrd: &[u8],
     ) -> Result<u32, JsValue> {
+        let vt = self.inner.bus.vt_ips;
+        let quiet = self.inner.bus.linux_quiet;
         let entry = self.inner.load_linux(kernel, dtb, initrd)
             .map_err(|e| JsValue::from_str(&e))?;
+        self.snap_fp = crate::snapshot::build_fingerprint(
+            kernel, dtb, initrd, crate::LINUX_RAM_SIZE, vt, quiet, 4,
+        );
         Ok(entry as u32)
     }
 
@@ -646,6 +657,18 @@ impl PiEmu4 {
         core::mem::take(&mut self.inner.bus.console)
     }
 
+    /// Push a key byte into the shared PL011 RX FIFO (same path as PiEmu,
+    /// so a typed command reaches whichever core owns the console).
+    pub fn push_key(&mut self, b: u8) {
+        self.inner.bus.uart0_push(b);
+    }
+
+    /// Advance the wall clock by `us` microseconds (virtual-time mode
+    /// ignores it; mirrors PiEmu::wall_tick).
+    pub fn wall_tick(&mut self, us: u32) {
+        self.inner.bus.wall_tick(us as u64);
+    }
+
     /// Global instructions executed (exact to 2^53).
     pub fn insns(&self) -> f64 {
         self.inner.n as f64
@@ -656,14 +679,60 @@ impl PiEmu4 {
         self.inner.cpus[0].pc as u32
     }
 
+    /// Primary (core 0) SP for diagnostics/status.
+    pub fn sp(&self) -> u32 {
+        self.inner.cpus[0].sp as u32
+    }
+
     /// [started*4, mpidr*4, pc*4, n*4, fault_core+1 (0 = none)].
     /// All u32 (the wasm boundary has no u64 array ABI here).
     pub fn state(&self) -> Vec<u32> {
         self.inner.state()
     }
 
+    /// X0-X30 of one core as unsigned decimals (snapshot diff harness).
+    pub fn regs(&self, core: u32) -> Vec<String> {
+        let c = (core as usize).min(3);
+        self.inner.cpus[c].x.iter().map(|r| r.to_string()).collect()
+    }
+
+    /// UI-safe shared-RAM peek (same accessor as PiEmu::mem_read).
+    pub fn mem_read(&self, addr: u32, len: usize) -> Vec<u8> {
+        self.inner.bus.mem_read_bytes(addr as u64, len.min(4096))
+    }
+
     /// First fault as a short string (the tagged core is in `state()`).
     pub fn fault(&self) -> Option<String> {
         self.inner.fault_string()
+    }
+
+    /// FORMAT v3 four-core snapshot: four v2-layout sections (core 0 /
+    /// active-core view, ONE sparse RAM copy) plus S_CORES with all four
+    /// CPUs, Runners and banked Bus state. Single-core and v2 blobs are
+    /// rejected on restore.
+    pub fn save_snapshot(&self) -> Vec<u8> {
+        crate::snapshot::save4(&self.inner, self.snap_fp)
+    }
+
+    pub fn restore_snapshot(&mut self, bytes: &[u8]) -> Result<(), JsValue> {
+        crate::snapshot::restore4(bytes, &mut self.inner, self.snap_fp)
+            .map_err(|e| JsValue::from_str(e))?;
+        // Refresh the raw fallback pointers (the restored Bus may have a
+        // different RAM allocation than the one the loader created).
+        unsafe {
+            CUR_CPU = &mut self.inner.cpus[0] as *mut Cpu;
+            CUR_BUS = &mut self.inner.bus as *mut Bus;
+        }
+        Ok(())
+    }
+
+    /// Cheap header peek; works for both single-core and four-core v3 blobs.
+    pub fn snapshot_info(&self, bytes: &[u8]) -> Option<Vec<u32>> {
+        crate::snapshot::info(bytes).map(|(n, us, ram)| vec![n as u32, us as u32, ram])
+    }
+
+    /// Fingerprint of the loaded Linux image (VERSION 3 + core count 4).
+    pub fn snapshot_fingerprint(&self) -> u64 {
+        self.snap_fp
     }
 }

@@ -3122,6 +3122,12 @@ families were reverted and `cpu/src/jit_wasm.rs` is back at the known-good
 123-125 MIPS (upython) state. Do not retry those families without a
 least-4-pair alternating A/B that actually moves the median.
 
+### M133 — 4-core engine in the browser + snapshot v3 (DONE, uncommitted)
+
+- `index.html`/`src/main.js` add an opt-in `pi-linux-smp` mode: boots the real image via `PiEmu4` with `set_smp_bootargs(true)` (no `maxcpus=1`), same .data slicing/vt/quiet/4096 slices/batched rAF as pi-linux; stats show `c0..c3` up/mpidr/pc/n and `online 4/4`; progress panel uses SMP anchors and prints the SMP activation line once, labelled as derived from core state (quiet boot suppresses printk). `?worker=1` stays single-core; JIT never armed for SMP. `PiEmu4::push_key`/`wall_tick`/`sp`/`regs(core)` added in wasm.rs so typing works.
+- **Browser E2E 13/13**: `~ #` at 7.70 B global insns / 315 s wall, all four started with MPIDR 0..3, fault null, four core rows, `echo SMP_OK` round-trips, zero page errors. Default `pw-pi-linux` 8/8, `pw-verify` 29/29, single-core snapshot restore 3.33 s (<5 s) — no regressions.
+- `snapshot.rs` VERSION 3: v2 byte layout preserved for the first four sections; new `S_CORES` holds all four CPUs/Runners plus banked per-PE Bus state (MMU/TLB/timer/local-IC/IPIs/exclusive/uTLB), RAM sparse once; fingerprint mixes ncores/version so cross-type restores reject. `PiEmu4::{save,restore}_snapshot` + `snapshot_info/fingerprint`; `test/snapshot-roundtrip.mjs` v3 + 4-core Node differential; new native `cpu/examples/snap4.rs` round-trip (27.8 MB blob, restored digest and resumed trajectory byte-identical). `SNAP4 PASS`, smoke 25/25, fuzzer 1218/1218 both, simd 309/309, mmu-tlb 18/18, both 20M pins unchanged.
+
 ## Key risks (M49: unicorn retired — the first two risks below are closed)
 
 - ~~Core patch (Phase 1) is the big unknown~~ CLOSED by the M49 removal:

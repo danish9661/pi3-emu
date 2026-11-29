@@ -54,6 +54,7 @@
           <option value="eth">eth (LAN7800 ethernet)</option>
           <option value="linux">linux (kernel boot)</option>
           <option value="pi-linux">pi-linux (own core, real image)</option>
+          <option value="pi-linux-smp">pi-linux-smp (4 cores, experimental)</option>
         </select>
         <select id="linuxConfig" style="display:none">
           <option value="minimal" selected>minimal (fast boot)</option>
@@ -95,8 +96,10 @@
           <span class="pi-bar"><span id="piBarFill"></span></span>
           <span class="k">mips</span> <span id="piMips">—</span>
           <span class="k">insns/s</span> <span id="piIps">—</span>
+          <span class="k" id="piCoreLine" hidden>cpus <strong id="piCores">c0..c3 waiting</strong></span>
         </div>
         <div class="hint">Quiet kernel boot: the console stays short while initcalls run (billions of instructions) — watch the progress line above. <code>shell ready</code> appears only when the real <code>~ #</code> prompt arrives.</div>
+        <div class="hint" id="piSmpHint" hidden>pi-linux-smp uses four pi-cpu cores sharing one 512 MB RAM and the real kernel8.img. Cores 1..3 are released from the DTB spin table. Whole-VM Save/Restore and key injection wait on new PiEmu4 exports; the four core rows are in the stats line.</div>
       </div>
       <div id="linuxBoot" class="hint" hidden></div>
     </main>
