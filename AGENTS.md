@@ -3110,6 +3110,18 @@ rows come from `aarch64-none-elf-as`, never hand-hex.
 - `test/linux-smp-e2e.mjs` + `test/smp-stage.sh` are the permanent gates: single-core pin hard-fail, then `PI3_SMP=1 triage4` at `SMP_BUDGET` (8e9) asserting 4 CPUs online, root mount, init exec, `~ #`, zero faults/panics. Verified green: 12/12 checks, wall 370 s, console 18 643 B.
 - Single-core pin byte-identical at slices 4096 and 65536; smoke 25/25, fuzzer 1218/1218 both modes, simd 309/309, mmu-tlb 18/18. `PI3_IPITRACE` is flag-gated (OnceLock, both NAMES lists updated). Browser `PiEmu4` wiring and snapshot v3 still pending.
 
+### M132 note — Linux-shell JIT experiment: honest negative
+
+`test/jit-linux-bench.mjs` is a repeatable persistent-profile + restored-
+snapshot A/B for the pi-linux post-boot shell. Four alternating pairs on
+`HEAD` showed ~1.0x (21.8/20.9 MIPS interp/JIT), and an experimental build
+adding native PAC/AUT hints, logical-shifted-register, MRS SP_EL0/TPIDR
+and pre/post-index LDP/STP measured 0.94x — the targeted fallback words
+disappeared but no repeatable throughput win did, so ALL experimental JIT
+families were reverted and `cpu/src/jit_wasm.rs` is back at the known-good
+123-125 MIPS (upython) state. Do not retry those families without a
+least-4-pair alternating A/B that actually moves the median.
+
 ## Key risks (M49: unicorn retired — the first two risks below are closed)
 
 - ~~Core patch (Phase 1) is the big unknown~~ CLOSED by the M49 removal:
