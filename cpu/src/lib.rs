@@ -278,6 +278,13 @@ pub struct Bus {
     /// Browser-only quiet boot (loglevel=1) to avoid DOM churn from the
     /// kernel's multi-MB printk stream. Native triage leaves it false.
     pub linux_quiet: bool,
+    /// S3 opt-in: use 4-core bootargs (BOOTARGS with `maxcpus=1` removed)
+    /// so the kernel brings up all four spin-table secondaries. Default
+    /// false — the single-core 20M pin must stay byte-identical. Set only
+    /// by `Runner4::set_smp_bootargs` / `PiEmu4::set_smp_bootargs` / triage4.
+    pub linux_smp_bootargs: bool,
+    /// The exact bootargs string written into DTB /chosen (diagnostic).
+    pub bootargs_text: String,
     /// S0: number of live cores. Defaults to 1 — this milestone is a PURE
     /// REFACTOR and no code here ever raises it. Later stages set it before
     /// running a multicore guest. Never > CORE_SLOTS.
@@ -873,6 +880,26 @@ pub struct Bus {
     local_timer_ctl_bank: [u32; CORE_SLOTS],
     local_mbox_ctl_bank: [u32; CORE_SLOTS],
     irq_ret_pending_bank: [bool; CORE_SLOTS],
+    // ---- S2/S3 local-block + IPI state -------------------------------------
+    // Real BCM2836 local-intc stride: CORE<n>_TIMER_INT_CONTROL at
+    // LOCAL+0x40+4n, MAILBOX_INT_CONTROL at +0x50+4n, IRQ_SRC at +0x60+4n,
+    // FIQ_SRC at +0x70+4n. `local_timer_ctl0`/`local_mbox_ctl0` above are
+    // the active-core shims (banked in S0); these arrays are the real
+    // per-core backing, so a core reading ANOTHER core's offset sees that
+    // core's state (the kernel does this when programming secondaries).
+    local_fiq_src_bank: [u32; CORE_SLOTS],
+    // IPI mailboxes: SET at LOCAL+0x80+16n+4m, CLR at LOCAL+0xC0+16n+4m
+    // (m = mailbox 0..3). SET is OR (writing a bit raises it), CLR is
+    // read-and-W1C (read returns the live value, writing 1 clears it).
+    // Bits 4..7 of CORE<n>_IRQ_SRC mirror the four mailbox words.
+    local_mailbox_bank: [[u32; 4]; CORE_SLOTS],
+    /// S3 cross-core exclusive monitor: per-core reservation registered by
+    /// `Cpu` on LDXR/LDAXR. `Bus::write` (with ncores>1) marks a foreign
+    /// core's reservation invalid when a store overlaps it; `Runner4`
+    /// applies the invalidation to the real `Cpu` after each core's slice.
+    /// Gated on ncores>1 so the single-core M69 behavior is untouched.
+    excl_watch: [(u64, u64, bool); CORE_SLOTS],
+    excl_invalidated: [bool; CORE_SLOTS],
     #[cfg(target_arch = "wasm32")]
     jit_utlb: [Utlb; CORE_SLOTS],
 }
@@ -1101,10 +1128,16 @@ impl Bus {
             local_timer_ctl_bank: [0; CORE_SLOTS],
             local_mbox_ctl_bank: [0; CORE_SLOTS],
             irq_ret_pending_bank: [false; CORE_SLOTS],
+            local_fiq_src_bank: [0; CORE_SLOTS],
+            local_mailbox_bank: [[0; 4]; CORE_SLOTS],
+            excl_watch: [(0, 0, false); CORE_SLOTS],
+            excl_invalidated: [false; CORE_SLOTS],
             #[cfg(target_arch = "wasm32")]
             jit_utlb: core::array::from_fn(|_| Utlb { gen: 0, tag: [0; 128], delta: [0; 128] }),
             linux_mode: false,
             linux_quiet: false,
+            linux_smp_bootargs: false,
+            bootargs_text: String::new(),
             ncores: 1,
             active_core: 0,
         };
@@ -1952,6 +1985,134 @@ impl Bus {
     /// not re-assert the line after CNTP is done).
     pub fn cntp_line(&self) -> bool {
         (self.bcntp_ctl() & 1) != 0 && (self.bcntp_ctl() & 2) == 0 && self.bcntp_istatus()
+    }
+
+    // ---- S2/S3 per-core helpers -------------------------------------------
+    /// CNTP line for an explicit core (S3 delivery/report reads other cores'
+    /// banks via +0x60+4n). Core 0 / ncores==1 uses the active shim exactly.
+    #[inline(always)]
+    pub fn cntp_line_for(&self, c: usize) -> bool {
+        let c = c.min(CORE_SLOTS - 1);
+        if c == self.pe() {
+            self.cntp_line()
+        } else {
+            let ctl = self.cntp_ctl_bank[c];
+            (ctl & 1) != 0 && (ctl & 2) == 0 && self.cntp_istatus_bank[c]
+        }
+    }
+
+    #[inline(always)]
+    pub fn local_timer_ctl_for(&self, c: usize) -> u32 {
+        let c = c.min(CORE_SLOTS - 1);
+        if c == self.pe() { self.bltimer() } else { self.local_timer_ctl_bank[c] }
+    }
+
+    #[inline(always)]
+    pub fn local_mbox_ctl_for(&self, c: usize) -> u32 {
+        let c = c.min(CORE_SLOTS - 1);
+        if c == self.pe() { self.blmbox() } else { self.local_mbox_ctl_bank[c] }
+    }
+
+    /// Mailbox words pending for a core (ORE of all four). Bit (4+m) of
+    /// CORE<n>_IRQ_SRC is set for any live mailbox word whose local enable
+    /// (MAILBOX_INT_CONTROL<n> bit m) is set.
+    #[inline(always)]
+    pub fn mailbox_src_for(&self, c: usize) -> u32 {
+        let c = c.min(CORE_SLOTS - 1);
+        let en = self.local_mbox_ctl_for(c);
+        let mut v = 0u32;
+        for m in 0..4 {
+            if self.local_mailbox_bank[c][m] != 0 && (en & (1 << m)) != 0 {
+                v |= 1 << (4 + m);
+            }
+        }
+        v
+    }
+
+    /// True when the legacy GPU line is routed to this core. The kernel
+    /// writes 0x0 at boot (M61) — the legacy value routes to core 0 and is
+    /// byte-identical to the single-core path. A nonzero value is a core
+    /// mask (bit n = core n), matching the BCM2836 GPU_ROUTING register.
+    #[inline(always)]
+    pub fn gpu_routed_to(&self, c: usize) -> bool {
+        if self.local_gpu_routing == 0 { c == 0 } else { (self.local_gpu_routing >> c) & 1 != 0 }
+    }
+
+    /// Combined local IRQ source for a core: CNTP (gated by that core's
+    /// TIMER_INT_CONTROL bit1), the four IPI mailboxes, and the legacy GPU
+    /// line when routed to this core. Used by Runner4 delivery; the
+    /// single-core Runner keeps the old `legacy_line() || cntp_gated` test.
+    #[inline(always)]
+    pub fn local_irq_line_for(&self, c: usize) -> bool {
+        let c = c.min(CORE_SLOTS - 1);
+        let cntp = if self.linux_mode {
+            (self.local_timer_ctl_for(c) & (1 << 1)) != 0 && self.cntp_line_for(c)
+        } else {
+            self.cntp_line_for(c)
+        };
+        cntp || self.mailbox_src_for(c) != 0 || (self.gpu_routed_to(c) && self.legacy_line())
+    }
+
+    /// Single delivery predicate for `Runner::run_to`. For ncores==1 this
+    /// is byte-for-byte the old `legacy_line() || cntp_gated` expression
+    /// (the 20M pin depends on it). For ncores>1 it uses the active core's
+    /// real local-block line (CNTP + IPI mailboxes + routed GPU).
+    #[inline(always)]
+    pub fn delivery_line(&self) -> bool {
+        if self.ncores > 1 {
+            self.local_irq_line_for(self.pe())
+        } else {
+            let cntp_gated = if self.linux_mode {
+                (self.local_timer_ctl0_pub() & (1 << 1)) != 0 && self.cntp_line()
+            } else {
+                self.cntp_line()
+            };
+            self.legacy_line() || cntp_gated
+        }
+    }
+
+    /// Host IPI injection: OR bits into core `c`'s mailbox `m`.
+    pub fn ipi_set(&mut self, c: usize, m: usize, bits: u32) {
+        let c = c.min(CORE_SLOTS - 1);
+        let m = m.min(3);
+        self.local_mailbox_bank[c][m] |= bits;
+    }
+
+    /// Cross-core exclusive monitor (S3). `note_excl` is called by Cpu on
+    /// LDXR/LDAXR; `Bus::write` clears foreign reservations whose byte range
+    /// overlaps the store. Runner4 applies the flags to the real Cpus after
+    /// each core's slice.
+    #[inline(always)]
+    pub fn note_excl(&mut self, c: usize, addr: u64, size: u64) {
+        self.excl_watch[c.min(CORE_SLOTS - 1)] = (addr, size, true);
+    }
+    #[inline(always)]
+    pub fn clear_excl_note(&mut self, c: usize) {
+        self.excl_watch[c.min(CORE_SLOTS - 1)].2 = false;
+    }
+    #[inline(always)]
+    pub fn take_excl_invalidated(&mut self, c: usize) -> bool {
+        let c = c.min(CORE_SLOTS - 1);
+        let v = self.excl_invalidated[c];
+        self.excl_invalidated[c] = false;
+        v
+    }
+
+    /// Called at the top of `Bus::write` when ncores>1. A store by the
+    /// active core clears any FOREIGN reservation whose byte range overlaps
+    /// the stored range (ARM ARM: a store by another PE invalidates the
+    /// local monitor). Single-core is gated out entirely (M69 untouched).
+    #[inline(always)]
+    fn invalidate_foreign_excl(&mut self, addr: u64, size: u64) {
+        let me = self.pe();
+        let end = addr + size.max(1);
+        for c in 0..CORE_SLOTS {
+            if c == me { continue; }
+            let (a, n, valid) = self.excl_watch[c];
+            if valid && a < end && addr < a + n.max(1) {
+                self.excl_invalidated[c] = true;
+            }
+        }
     }
 
     /// M117: hardware sets ISTATUS when the ENABLED counter reaches
@@ -5280,57 +5441,71 @@ impl Bus {
             // so the handler walk is proven by execution (the chained
             // handler must read +0x60 to find the GPU bit, then the IC
             // BASIC/PENDING1 to find bank-0 bit 1, then MAIL0_RD).
-            if Self::is_page(addr, size, LOCAL_BASE) && addr - LOCAL_BASE == 0x60 {
-                let mut v = 0u64;
+            if Self::is_page(addr, size, LOCAL_BASE) {
+                let off = addr - LOCAL_BASE;
+                // S2/S3: the local block is REAL per-core with a 4-byte
+                // stride. CORE<n>_IRQ_SRC is at +0x60+4n, FIQ_SRC at
+                // +0x70+4n, TIMER_INT_CONTROL at +0x40+4n, MAILBOX_INT_
+                // CONTROL at +0x50+4n. Core 0 / ncores==1 reads exactly
+                // the old scalar cells (byte-identical pins).
+                //
                 // M61 BARE-METAL COMPAT (lirq/rpi-kernel green): the
                 // bare-metal guests never program LOCAL_TIMER_INT_CONTROL0
                 // (no local-block driver — they use the raw timer), so a
-                // hard gate on the enable bit would starve them (proven:
-                // lirq Phase A + rpi-kernel timer ticks died with the
-                // gate). Gate by the LINUX condition only in linux_mode;
-                // bare-metal keeps the legacy raw-compare behavior.
-                // Upstream truth stands: Linux's tick unmasks bit 1 at
-                // +0x40 and the handler dispatches on the reported bit.
-                // M62 TIMER REPORT (DTB-oracle + code-read): the DTB's
-                // /timer node is `arm,armv7-timer` with interrupt-parent
-                // = local_intc and PPI interrupts — the arch timer is a
-                // LOCAL line (irq-bcm2836.c LOCAL_IRQ_CNT*), never a
-                // legacy armctrl bank-1 line. The +0x60 READ arm and the
-                // runner DELIVERY gate use the same `cntp_ok` condition
-                // (local-enable && cntp_line incl. IMASK), so a reported
-                // bit1 always means a deliverable timer IRQ and vice
-                // versa — no report/deliver skew by construction.
-                // (An earlier comment revision claimed reporting bit1
-                // for a quiet line caused the 11358-no-ICRD stall; the
-                // timeronly run disproved it — identical LOCALRD
-                // val=0x102 ×11358 with the comment-only change and
-                // still ICRD=0. The stall is elsewhere: see M62h.)
-                let cntp_ok = if self.linux_mode {
-                    (self.bltimer() & (1 << 1)) != 0 && self.cntp_line()
-                } else {
-                    self.cntp_line()
-                };
-                if cntp_ok {
-                    v |= 1 << 1;
+                // hard gate on the enable bit would starve them. Gate by
+                // the LINUX condition only in linux_mode; bare-metal keeps
+                // the legacy raw-compare behavior. The +0x60 read arm and
+                // the runner delivery gate use the same `cntp_ok` test.
+                if off >= 0x60 && off < 0x70 && (off - 0x60) % 4 == 0 {
+                    let c = ((off - 0x60) / 4) as usize;
+                    let mut v = 0u64;
+                    let cntp_ok = if self.linux_mode {
+                        (self.local_timer_ctl_for(c) & (1 << 1)) != 0 && self.cntp_line_for(c)
+                    } else {
+                        self.cntp_line_for(c)
+                    };
+                    if cntp_ok { v |= 1 << 1; }
+                    if self.gpu_routed_to(c) && self.legacy_line() { v |= 1 << 8; }
+                    if self.ncores > 1 { v |= self.mailbox_src_for(c) as u64; }
+                    if flag("MBOXTAG") {
+                        eprintln!("LOCALRD off=0x{:x} val=0x{:x} legacy={} cntp={} core={}",
+                            off, v & mask(size), self.legacy_line() as u8, self.cntp_line_for(c) as u8, c);
+                    }
+                    return Ok(v & mask(size));
                 }
-                if self.local_gpu_routing == 0 && self.legacy_line() {
-                    v |= 1 << 8;
+                if off >= 0x70 && off < 0x80 && (off - 0x70) % 4 == 0 && self.ncores > 1 {
+                    // FIQ_SRC mirrors the IRQ source bits (no FIQ path is
+                    // modeled). Kept ncores>1-gated so core 0's old reads
+                    // are untouched.
+                    let c = ((off - 0x70) / 4) as usize;
+                    let mut v = 0u64;
+                    if self.cntp_line_for(c) { v |= 1 << 1; }
+                    v |= self.mailbox_src_for(c) as u64;
+                    return Ok(v & mask(size));
                 }
-                if flag("MBOXTAG") {
-                    eprintln!("LOCALRD off=0x60 val=0x{:x} legacy={} cntp={}", v & mask(size), self.legacy_line() as u8, self.cntp_line() as u8);
+                if off >= 0x40 && off < 0x50 && (off - 0x40) % 4 == 0 {
+                    let c = ((off - 0x40) / 4) as usize;
+                    return Ok(self.local_timer_ctl_for(c) as u64 & mask(size));
                 }
-                return Ok(v & mask(size));
+                if off >= 0x50 && off < 0x60 && (off - 0x50) % 4 == 0 {
+                    let c = ((off - 0x50) / 4) as usize;
+                    return Ok(self.local_mbox_ctl_for(c) as u64 & mask(size));
+                }
+                if self.ncores > 1 && off >= 0x80 && off < 0x90 && (off - 0x80) % 4 == 0 {
+                    let c = ((off - 0x80) / 16) as usize;
+                    let m = ((off - 0x80) % 16 / 4) as usize;
+                    return Ok(self.local_mailbox_bank[c][m] as u64 & mask(size));
+                }
+                if self.ncores > 1 && off >= 0xc0 && off < 0xd0 && (off - 0xc0) % 4 == 0 {
+                    let c = ((off - 0xc0) / 16) as usize;
+                    let m = ((off - 0xc0) % 16 / 4) as usize;
+                    return Ok(self.local_mailbox_bank[c][m] as u64 & mask(size));
+                }
+                if off == 0x0c {
+                    return Ok(self.local_gpu_routing as u64 & mask(size));
+                }
+                return Ok(0); // unmodeled cells read zero, like the facade
             }
-            if Self::is_page(addr, size, LOCAL_BASE) && addr - LOCAL_BASE == 0x0c {
-                return Ok(self.local_gpu_routing as u64 & mask(size));
-            }
-            if Self::is_page(addr, size, LOCAL_BASE) && addr - LOCAL_BASE == 0x40 {
-                return Ok(self.bltimer() as u64 & mask(size));
-            }
-            if Self::is_page(addr, size, LOCAL_BASE) && addr - LOCAL_BASE == 0x50 {
-                return Ok(self.blmbox() as u64 & mask(size));
-            }
-            return Ok(0); // unmodeled cells read zero, like the facade
         }
         // M74d peripheral umbrella READ (LAST modeled-window check
         // before the fault): any other touch inside 0x3f000000..
@@ -5366,6 +5541,11 @@ impl Bus {
     /// equivalent. Device windows keep their priority by delegating too.
     #[inline(always)]
     pub fn write(&mut self, addr: u64, size: u64, val: u64) -> Result<(), Fault> {
+        // S3 cross-core exclusive invalidation. Zero-cost for the default
+        // single core (ncores==1), so M69 semantics and all pins are intact.
+        if self.ncores > 1 {
+            self.invalidate_foreign_excl(addr, size);
+        }
         if (self.bsctlr() & 1) == 0 {
             // pawatch_range() is the same OnceLock lookup the slow head
             // does when unarmed; if a PI3_PAWATCH is configured we let the
@@ -6382,17 +6562,35 @@ impl Bus {
         }
         if Self::is_page(addr, size, MBOX_PAGE) || Self::is_page(addr, size, LOCAL_BASE) {
             // GPU_ROUTING latch (LOCAL+0x0C): gates CORE_IRQ_SRC bit 8
-            // (see the read arm). Timer/mailbox control cells (+0x40/
-            // +0x50) latch (see the read arm). All other local cells
-            // absorb.
-            if Self::is_page(addr, size, LOCAL_BASE) && addr - LOCAL_BASE == 0x0c {
-                self.local_gpu_routing = (val & mask(size)) as u32;
-            }
-            if Self::is_page(addr, size, LOCAL_BASE) && addr - LOCAL_BASE == 0x40 {
-                self.set_bltimer((val & mask(size)) as u32);
-            }
-            if Self::is_page(addr, size, LOCAL_BASE) && addr - LOCAL_BASE == 0x50 {
-                self.set_blmbox((val & mask(size)) as u32);
+            // (see the read arm). S2/S3 real stride: TIMER_INT_CONTROL at
+            // +0x40+4n, MAILBOX_INT_CONTROL at +0x50+4n, mailboxes SET at
+            // +0x80+16n+4m (OR) and CLR at +0xC0+16n+4m (W1C). Core 0 /
+            // ncores==1 writes exactly the old scalar cells.
+            if Self::is_page(addr, size, LOCAL_BASE) {
+                let off = addr - LOCAL_BASE;
+                let v = (val & mask(size)) as u32;
+                if off == 0x0c {
+                    self.local_gpu_routing = v;
+                } else if off >= 0x40 && off < 0x50 && (off - 0x40) % 4 == 0 {
+                    let c = ((off - 0x40) / 4) as usize;
+                    if c == self.pe() { self.set_bltimer(v); }
+                    else { self.local_timer_ctl_bank[c] = v; }
+                } else if off >= 0x50 && off < 0x60 && (off - 0x50) % 4 == 0 {
+                    let c = ((off - 0x50) / 4) as usize;
+                    if c == self.pe() { self.set_blmbox(v); }
+                    else { self.local_mbox_ctl_bank[c] = v; }
+                } else if self.ncores > 1 && off >= 0x80 && off < 0x90 && (off - 0x80) % 4 == 0 {
+                    // MAILBOXn_SET<m>: OR the written bits in (a 0 write
+                    // is a no-op — real hardware ignores zero bits).
+                    let c = ((off - 0x80) / 16) as usize;
+                    let m = ((off - 0x80) % 16 / 4) as usize;
+                    self.local_mailbox_bank[c][m] |= v;
+                } else if self.ncores > 1 && off >= 0xc0 && off < 0xd0 && (off - 0xc0) % 4 == 0 {
+                    // MAILBOXn_CLR<m>: read-and-W1C (write 1 clears).
+                    let c = ((off - 0xc0) / 16) as usize;
+                    let m = ((off - 0xc0) % 16 / 4) as usize;
+                    self.local_mailbox_bank[c][m] &= !v;
+                }
             }
             return Ok(()); // unmodeled cells absorb writes, like the facade
         }
@@ -9918,6 +10116,7 @@ impl Cpu {
             };
             // Any STXR clears the reservation (success or fail — ARM ARM).
             self.excl_valid = false;
+            if bus.ncores > 1 { bus.clear_excl_note(self.core_id as usize); }
             let rs = bits(w, 20, 16);
             if ok {
                 let v = if nbytes == 8 { self.r(rd) } else { self.r(rd) & mask(nbytes) };
@@ -10166,6 +10365,7 @@ impl Cpu {
                     self.excl_val = v & mask(nbytes);
                     self.excl_size = nbytes;
                     self.excl_valid = true;
+                    if bus.ncores > 1 { bus.note_excl(self.core_id as usize, addr, nbytes); }
                     self.w(rd, v, nbytes == 8);
                 } else if (o2 == 0b100 && l == 0) || (o2 == 0b110 && l == 1) {
                     // STLR (o2==100/L==0) / LDAR (o2==110/L==1):
@@ -10285,6 +10485,7 @@ impl Cpu {
                     true
                 };
                 self.excl_valid = false;
+                if bus.ncores > 1 { bus.clear_excl_note(self.core_id as usize); }
                 if old == (cmp & mask(size_b)) && reserved_ok {
                     bus.write(addr, size_b, new & mask(size_b))
                         .map_err(|_| Fault::UnmappedData(addr))?;
@@ -12511,17 +12712,26 @@ fn patch_dtb_chosen(bus: &mut Bus, initrd_len: u64) {
     // Browser-only quiet boot: suppress the ~2 MB of KERN_INFO printk
     // traffic that the page appends to #term every frame. Native triage
     // keeps loglevel=8 so its markers/diagnostics are unchanged.
-    let quiet_args;
-    let bootargs: &[u8] = if bus.linux_quiet {
-        let mut v = BOOTARGS.to_vec();
-        if let Some(p) = v.windows(10).position(|w| w == b"loglevel=8") {
-            v[p + 9] = b'1';
+    // S3 opt-in 4-core bootargs: remove `maxcpus=1` (the kernel then brings
+    // up all four DTB-advertised spin-table CPUs). Both edits are applied
+    // to the same scratch Vec; with neither flag set the bytes are
+    // byte-identical to BOOTARGS (the single-core 20M pin depends on it).
+    let mut args_vec = BOOTARGS.to_vec();
+    if bus.linux_smp_bootargs {
+        if let Some(p) = args_vec.windows(9).position(|w| w == b"maxcpus=1") {
+            args_vec.drain(p..p + 9);
+            if args_vec.get(p) == Some(&b' ') {
+                args_vec.remove(p);
+            }
         }
-        quiet_args = v;
-        &quiet_args
-    } else {
-        BOOTARGS
-    };
+    }
+    if bus.linux_quiet {
+        if let Some(p) = args_vec.windows(10).position(|w| w == b"loglevel=8") {
+            args_vec[p + 9] = b'1';
+        }
+    }
+    let bootargs: &[u8] = &args_vec;
+    bus.bootargs_text = String::from_utf8_lossy(bootargs).into_owned();
     // M60 memory@0 FIX (console-proven: the stock DTB's memory@0 reg is
     // all-ZERO — qemu fills real RAM size via -m 512M; without it the
     // kernel sees 0 bytes, CMA fails, panic at

@@ -448,14 +448,12 @@ impl Runner {
             // only (see the +0x60 read arm); bare-metal guests (lirq
             // Phase A, rpi-kernel ticks) never touch +0x40 and keep the
             // legacy raw-compare delivery.
-            let cntp_gated = if bus.linux_mode {
-                (bus.local_timer_ctl0_pub() & (1 << 1)) != 0 && bus.cntp_line()
-            } else {
-                bus.cntp_line()
-            };
+            // S3: `delivery_line()` is the old expression verbatim when
+            // ncores==1; with four cores it reads the ACTIVE core's real
+            // local block (CNTP + IPI mailboxes + routed GPU line).
             if self.vector_pending.is_none()
                 && !cpu.irq_masked()
-                && (bus.legacy_line() || cntp_gated)
+                && bus.delivery_line()
             {
                 // Real exception entry snapshot at the CURRENT end-of-chunk
                 // pc/PSTATE (= facade post-slice irqElr timing, which the
@@ -823,9 +821,12 @@ impl Runner4 {
     pub fn load_linux(&mut self, kernel: &[u8], dtb: &[u8], initrd: &[u8]) -> Result<u64, String> {
         let vt = self.bus.vt_ips;
         let quiet = self.bus.linux_quiet;
+        let smp = self.bus.linux_smp_bootargs;
         self.bus = Bus::new();
         self.bus.vt_ips = vt;
         self.bus.linux_quiet = quiet;
+        // S3: preserve the host's opt-in before `load_linux` patches the DTB.
+        self.bus.linux_smp_bootargs = smp;
         self.bus.ncores = 4;
         self.bus.set_active_core(0);
         let entry = crate::load_linux(&mut self.bus, kernel, dtb, initrd)?;
@@ -853,6 +854,32 @@ impl Runner4 {
         self.slice = slice.max(1);
         for r in &mut self.runners {
             r.slice = self.slice;
+        }
+    }
+
+    /// S3 opt-in: drop `maxcpus=1` from the DTB bootargs so the kernel
+    /// releases all four spin-table secondaries. Must be set BEFORE
+    /// `load_linux` (the DTB is patched there). Default false — every
+    /// single-core path and the S1 probe stay on the stock cmdline.
+    pub fn set_smp_bootargs(&mut self, on: bool) {
+        self.bus.linux_smp_bootargs = on;
+    }
+
+    /// Host IPI injection into a core's local mailbox (bridge/probe hook).
+    pub fn ipi_set(&mut self, core: usize, mbox: usize, bits: u32) {
+        self.bus.ipi_set(core, mbox, bits);
+    }
+
+    /// Apply cross-core exclusive invalidations recorded by `Bus::write`
+    /// during the slice just executed. Gated on ncores>1; with one core the
+    /// flags are never raised and this is a no-op (M69 unchanged).
+    #[inline(always)]
+    fn apply_excl_invalidations(&mut self) {
+        if self.bus.ncores <= 1 { return; }
+        for c in 0..4 {
+            if self.bus.take_excl_invalidated(c) {
+                self.cpus[c].excl_valid = false;
+            }
         }
     }
 
@@ -921,6 +948,9 @@ impl Runner4 {
                     self.fault = Some((c, f));
                     break;
                 }
+                // S3: a store by this core may have invalidated another
+                // core's exclusive reservation (gated on ncores>1).
+                self.apply_excl_invalidations();
             }
             // ONE arbitration per super-chunk, never per core (see above).
             self.arbitrate();

@@ -622,6 +622,13 @@ impl PiEmu4 {
         self.inner.bus.linux_quiet = on;
     }
 
+    /// S3 opt-in: boot with four CPUs (drop `maxcpus=1` from the DTB
+    /// bootargs). Call before `load_linux`. Off by default — the stock
+    /// single-core `/pi_cpu/` path never calls this.
+    pub fn set_smp_bootargs(&mut self, on: bool) {
+        self.inner.set_smp_bootargs(on);
+    }
+
     /// Run up to `n` more GLOBAL instructions (summed over all cores).
     /// Returns instructions executed; stops early on fault.
     pub fn run(&mut self, n: u32) -> u32 {

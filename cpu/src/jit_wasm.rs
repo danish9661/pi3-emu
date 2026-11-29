@@ -785,6 +785,31 @@ fn emit_insn(w: &mut W, i: u32, pc: u64, loop_depth: u32) -> bool {
         w.route(target, loop_depth);
         return true;
     }
+    // BR / BLR / RET — register-indirect exit from the region. Assembler
+    // truth: br x8=0xd61f0100, blr x8=0xd63f0100, ret x8=0xd65f0100,
+    // bare ret=0xd65f03c0 (Rn=30); `i & 0xffff_fc1f` masks Rn (bits 9:5)
+    // and the unallocated bits 12:10, exactly like the interpreter's
+    // `(w >> 25) & 0x7f == 0b1101011` class + bit23:21 opc. ERET (0xd69f),
+    // BR-AA (0xd6bf) and SVC/HVC stay on the authoritative fallback.
+    //
+    // The target is a RUNTIME value, so this is always a REGION EXIT: set
+    // cpu.pc from Xn (r31 reads XZR, NOT the banked SP — `r()` in lib.rs),
+    // bump the count, and return. The runner resumes at cpu.pc (or chains
+    // into another compiled region via has_block); there is no static
+    // fall-through into an unrelated block. BLR additionally writes LR with
+    // pc+4 (self.pc is already advanced when the interpreter executes it).
+    let ibr = i & 0xffff_fc1f;
+    if matches!(ibr, 0xd61f_0000 | 0xd63f_0000 | 0xd65f_0000) {
+        w.bump();
+        if ibr == 0xd63f_0000 {
+            w.i64c((pc.wrapping_add(4)) as i64);
+            w.store64(w.off_x + 8 * 30); // BLR: LR = pc+4
+        }
+        w.get_reg(rn); // XZR for r31
+        w.store64(w.off_pc);
+        w.ret_count();
+        return true;
+    }
     // cbz / cbnz — inline predicate, conditional region jump.
     if (i & 0x7e00_0000) == 0x3400_0000 {
         let target = pc.wrapping_add(sext((bits(i, 23, 5) as u64) << 2, 21) as u64);
@@ -872,10 +897,14 @@ fn emit_insn(w: &mut W, i: u32, pc: u64, loop_depth: u32) -> bool {
     }
     // ADD/SUB shifted register: bits[28:24]=01011, bit21=0 (assembler truth:
     // `add x0,sp,x2` is the EXTENDED form, bit21=1, and falls back here).
+    // S=1 (CMP/CMN/ADDS/SUBS) is native too: `cmp w1,wzr`=0x6b1f003f,
+    // `cmp x1,x2`=0xeb02003f, `cmn x1,x2`=0xab02003f, `adds x0,x1,x2`=
+    // 0xab020020, `subs w0,w1,w2,asr #4`=0x6b821020 — all share this mask;
+    // the S=0 forms (NEG aliases) keep their r31 carve-out below.
     // With S=1 we compute/publish NZCV natively; Rn=31 reads SP for ADD and
     // XZR for SUB (the interpreter's NEG quirk), Rd=31 discards (CMP/CMN).
     // Without S, Rn/Rd=31 keep falling back (NEG writes SP for Rd=31).
-    if (i & 0x1f00_0000) == 0x0b00_0000 && !bit(i, 21) && !bit(i, 29) {
+    if (i & 0x1f00_0000) == 0x0b00_0000 && !bit(i, 21) {
         let sub = bit(i, 30);
         let setf = bit(i, 29);
         let ty = bits(i, 23, 22);
@@ -1098,8 +1127,19 @@ fn emit_insn(w: &mut W, i: u32, pc: u64, loop_depth: u32) -> bool {
         // Treating it as unsigned made the VA +1008 instead of -16.
         let off = (sext(bits(i, 21, 15) as u64, 7) as i64) << 3;
         let rt2 = bits(i, 14, 10);
-        if rn != 31 && rd != 31 && rt2 != 31 {
-            w.get_reg(rn);
+        if rd != 31 && rt2 != 31 {
+            // rn=31 is the BANKED SP, not XZR (interpreter `b_ldp` uses
+            // `self.rsp(rn)`). This is the DOMINANT histogram case:
+            // `ldp x19,x20,[sp,#16]`=0xa94153f3 and
+            // `stp x19,x20,[sp,#16]`=0xa90153f3 both fell back before.
+            // Pre/post-index pairs (e.g. 0xa9b47bfd) stay on the fallback:
+            // no writeback exists in this unsigned-offset form, so the
+            // bank read is one value with no sp->x aliasing to preserve.
+            if rn == 31 {
+                w.get_sp();
+            } else {
+                w.get_reg(rn);
+            }
             if off != 0 {
                 w.i64c(off as i64);
                 w.op(0x7c); // i64.add

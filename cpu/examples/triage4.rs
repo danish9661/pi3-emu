@@ -42,12 +42,14 @@ fn slices() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
     (dtb.to_vec(), kernel.to_vec(), initrd.to_vec())
 }
 
-fn boot(dtb: &[u8], kernel: &[u8], initrd: &[u8], vt: u64, slice: u64) -> Runner4 {
+fn boot(dtb: &[u8], kernel: &[u8], initrd: &[u8], vt: u64, slice: u64, smp: bool) -> Runner4 {
     let mut r4 = Runner4::new();
     r4.bus.vt_ips = vt;
     r4.set_slice(slice);
+    if smp { r4.set_smp_bootargs(true); }
     let entry = r4.load_linux(kernel, dtb, initrd).expect("load_linux");
-    println!("triage4\tentry=0x{:x} ram=0x{:x} ncores={}", entry, r4.bus.ram_size(), r4.bus.ncores);
+    println!("triage4\tentry=0x{:x} ram=0x{:x} ncores={} smp={}", entry, r4.bus.ram_size(), r4.bus.ncores, smp);
+    println!("BOOTARGS\t{}", r4.bus.bootargs_text);
     r4
 }
 
@@ -65,11 +67,11 @@ fn probe(dtb: &[u8], kernel: &[u8], initrd: &[u8], slice: u64) {
     let per_core = (BASE + slice - 1) / slice * slice;
     // vt=0 makes both runs independent of virtual-time advance (there is no
     // arch timer in either), so the only changed input is the release word.
-    let mut control = boot(dtb, kernel, initrd, 0, slice);
+    let mut control = boot(dtb, kernel, initrd, 0, slice, false);
     control.budget = per_core;
     control.run_to(per_core);
 
-    let mut test = boot(dtb, kernel, initrd, 0, slice);
+    let mut test = boot(dtb, kernel, initrd, 0, slice, false);
     for (i, w) in STUB_WORDS.iter().enumerate() {
         test.bus.write(STUB_PA + 4 * i as u64, 4, *w as u64).expect("write stub");
     }
@@ -116,7 +118,10 @@ fn main() {
         return;
     }
 
-    let mut r4 = boot(&dtb, &kernel, &initrd, linux_ips(), slice);
+    // S3 opt-in (native): `PI3_SMP=1` drops `maxcpus=1` so the kernel
+    // releases all four spin-table CPUs. Default is unchanged (S1/S2).
+    let smp = std::env::var("PI3_SMP").is_ok();
+    let mut r4 = boot(&dtb, &kernel, &initrd, linux_ips(), slice, smp);
     r4.budget = budget;
     r4.run_to(budget);
     // Same first line shape as `triage.rs`, so the 20M pin checker reads
@@ -133,7 +138,21 @@ fn main() {
                 .unwrap_or_else(|| "null".into()));
     }
     let c = String::from_utf8_lossy(&r4.bus.console);
-    for m in ["Run /bin/init", "VFS: Mounted root", "Please press Enter", "~ #", "Kernel panic"] {
-        println!("marker\t{:<22} {}", m, c.matches(m).count());
+    for m in ["Booting Linux on physical CPU", "Bringing up secondary CPUs",
+              "Booted secondary processor", "failed to come online",
+              "Brought up 1 node", "SMP: Total of", "Run /bin/init",
+              "VFS: Mounted root", "Please press Enter", "~ #", "Kernel panic"] {
+        println!("marker\t{:<28} {}", m, c.matches(m).count());
+    }
+    // Last 400 bytes of the console (printable) — proves the tail position
+    // even when the bottom-of-scrollback markers have scrolled away.
+    let tail = &c[c.len().saturating_sub(400)..];
+    println!("tail\t{}", tail.chars().filter(|ch| *ch != '\r' && *ch != '\n').collect::<String>());
+    for line in c.lines() {
+        let l = line.trim();
+        if l.contains("Brought up") || l.contains("SMP: Total") || l.contains("secondary")
+           || l.contains("Booting Linux on physical CPU") {
+            println!("bootline\t{}", l);
+        }
     }
 }
