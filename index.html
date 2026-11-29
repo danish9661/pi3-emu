@@ -19,10 +19,17 @@
       <canvas id="fbscreen" class="fbscreen" width="160" height="120" hidden></canvas>
       <div class="hint" id="hint">click the terminal, then type (or use the keys below)</div>
       <div class="osk" id="osk">
-        <button class="k" data-keys="HI">HI</button>
-        <button class="k" data-keys="RPI">RPI</button>
-        <button class="k" data-keys="HELP">HELP</button>
-        <button class="k" data-keys="VER">VER</button>
+        <!-- Bare-metal shortcuts: hidden in pi-linux / pi-linux-smp (typing
+             "HI" or "HELP" as shell commands just produces "not found"). -->
+        <button class="k bare-only" data-keys="HI">HI</button>
+        <button class="k bare-only" data-keys="RPI">RPI</button>
+        <button class="k bare-only" data-keys="HELP">HELP</button>
+        <button class="k bare-only" data-keys="VER">VER</button>
+        <!-- Linux shortcuts: real commands, paced into the guest's PL011 RX
+             FIFO by main.js (never pasted into the DOM). Hidden by default. -->
+        <button class="k linux-only" data-cmd="ls" hidden title="type: ls">ls</button>
+        <button class="k linux-only" data-cmd="uname -a" hidden title="type: uname -a">uname -a</button>
+        <button class="k linux-only smp-only" data-cmd="cat /proc/cpuinfo" hidden title="type: cat /proc/cpuinfo">cpuinfo</button>
         <button class="k" data-action="bs">⌫</button>
         <button class="k" data-action="enter">⏎</button>
       </div>
@@ -76,10 +83,17 @@
           <button id="loadCard" type="button" title="Load a saved .bin card image and reboot">Load Card</button>
           <button id="resetCard" type="button" title="Forget the saved card and reboot pristine">Reset Card</button>
         </span>
-        <span id="snapbar" hidden title="Whole-VM snapshot: restore skips the cold boot">
-          <button id="saveSnap" type="button">Save VM</button>
-          <button id="loadSnap" type="button">Restore VM</button>
-          <button id="resetSnap" type="button">Forget VM</button>
+        <span id="snapbar" hidden title="Whole-VM snapshots: restore skips the cold boot">
+          <input id="snapName" class="oc-input" type="text" size="18" maxlength="64"
+                 title="Name for the next Save VM" aria-label="Snapshot name" />
+          <button id="saveSnap" type="button" title="Save this VM under the name above">Save VM</button>
+          <select id="snapList" title="Saved VM snapshots" aria-label="Saved VM snapshots">
+            <option value="">no snapshots saved</option>
+          </select>
+          <button id="loadSnap" type="button" title="Restore the selected snapshot">Restore VM</button>
+          <button id="deleteSnap" type="button" title="Delete the selected snapshot">Delete</button>
+          <button id="resetSnap" type="button" title="Forget the default VM snapshot (kept for older flows)">Forget VM</button>
+          <span id="snapMeta" class="snap-meta">run pi-linux to save a VM snapshot</span>
         </span>
         <span id="status">loading...</span>
       </div>
@@ -98,7 +112,7 @@
           <span class="k">insns/s</span> <span id="piIps">—</span>
           <span class="k" id="piCoreLine" hidden>cpus <strong id="piCores">c0..c3 waiting</strong></span>
         </div>
-        <div class="hint">Quiet kernel boot: the console stays short while initcalls run (billions of instructions) — watch the progress line above. <code>shell ready</code> appears only when the real <code>~ #</code> prompt arrives.</div>
+        <div class="hint">Quiet kernel boot: the console stays short while initcalls run (billions of instructions) — watch the progress line above, plus clearly labelled <code>[pi3 boot]</code> lines in the console. <code>shell ready</code> appears only when the real <code>~ #</code> prompt arrives.</div>
         <div class="hint" id="piSmpHint" hidden>pi-linux-smp uses four pi-cpu cores sharing one 512 MB RAM and the real kernel8.img. Cores 1..3 are released from the DTB spin table. Whole-VM Save/Restore and key injection wait on new PiEmu4 exports; the four core rows are in the stats line.</div>
       </div>
       <div id="linuxBoot" class="hint" hidden></div>

@@ -230,6 +230,19 @@ let consoleTail = ''; // rolling window so `~ #` split across slices still match
 // 99% so the panel never claims completion early.
 let piShellReady = false;
 let piRate = { insns: 0, ms: 0, ips: 0 }; // wall-clock insns/sec sampler
+// Emulator-generated boot notes in #term. loglevel=1 keeps guest printk
+// silent for billions of instructions, so these lines are labelled `[pi3
+// boot]` — never passed off as kernel output. Bounded by COUNT and by the
+// terminal byte budget so quiet boot stays under ~3 KB.
+const PI_BOOT_LOG_INTERVAL = 250e6;       // at most one periodic note / 250M insns
+const PI_BOOT_LOG_TRANSITION_GAP = 20e6;  // a stage change may log a little earlier
+const PI_BOOT_LOG_MAX_LINES = 40;
+const PI_BOOT_LOG_TERM_MAX = 3072;
+let piBootLog = { count: 0, lastN: 0, lastStage: '', shellReadyLogged: false };
+// Paced keyboard/paste queue: the guest's PL011 RX FIFO is only 16 deep, so
+// multi-byte input (paste, Linux command buttons) is fed one byte / ~28 ms.
+let inputQueue = [];
+let inputTimer = 0;
 // pi-linux-smp session state. Everything is feature-detected off PiEmu4's
 // REAL API — the wasm build has no snapshot/key exports on that type yet.
 let smpStartedAnnounced = false;
@@ -405,14 +418,76 @@ function updatePiProgress(mips) {
   if (piProgressEl) piProgressEl.classList.toggle('shell-ready', ready);
 }
 
+// Append a DOM node (text or a styled emulator note) while honouring the
+// user's scroll position. Using appendChild instead of `textContent +=`
+// keeps styled spans intact across later guest output.
+function appendTermNode(node) {
+  term.appendChild(node);
+  if (termStick) term.scrollTop = term.scrollHeight;
+}
+
 function draw(text) {
   if (!text) return;
   // M71 scrollable terminal: only autoscroll when the user is already
   // near the bottom (termStick). Before this, every slice forced
   // scrollTop=scrollHeight — during pi-linux's rAF loop that fires
   // every frame, so scrolling up snapped straight back down.
-  term.textContent += text;
-  if (termStick) term.scrollTop = term.scrollHeight;
+  appendTermNode(document.createTextNode(text));
+}
+
+function resetPiBootLog() {
+  piBootLog = { count: 0, lastN: 0, lastStage: '', shellReadyLogged: false };
+}
+
+function compactInsns(n) {
+  if (!Number.isFinite(n)) return '?';
+  if (n >= 1e9) return (n / 1e9).toFixed(2) + 'B';
+  if (n >= 1e6) return Math.round(n / 1e6) + 'M';
+  if (n >= 1e3) return Math.round(n / 1e3) + 'K';
+  return String(Math.round(n));
+}
+
+// ONE short, clearly labelled line per checkpoint. Never used for guest
+// text: the prefix makes it obvious this comes from the emulator.
+function logPiBootLine(stage, mips, minGap) {
+  if (WORKER_MODE || !pi || (mode !== PI_LINUX_MODE && mode !== PI_LINUX_SMP_MODE)) return false;
+  if (piBootLog.shellReadyLogged || piBootLog.count >= PI_BOOT_LOG_MAX_LINES) return false;
+  let n = stats.insns;
+  try { const v = pi.insns(); if (Number.isFinite(v)) n = v; } catch (_) {}
+  if (minGap && n - piBootLog.lastN < minGap) return false;
+  let pc = 0;
+  try { pc = pi.pc() >>> 0; } catch (_) {}
+  const line = '[pi3 boot] stage=' + String(stage).replace(/[()]/g, '') +
+    ' insns=' + compactInsns(n) + ' pc=0x' + pc.toString(16) +
+    ' mips=' + (mips && mips !== '—' ? mips : '?') + '\n';
+  // Budget the COMPLETE line: checking only the pre-append length let the
+  // last note push #term a little past 3 KB on the long SMP boot.
+  const prev = term.textContent || '';
+  if (prev.length + line.length + 1 > PI_BOOT_LOG_TERM_MAX) return false;
+  // Guest chunks need not end at a line boundary — start our own line.
+  if (prev && !/\n$/.test(prev)) appendTermNode(document.createTextNode('\n'));
+  appendTermNode(document.createTextNode(line));
+  piBootLog.count++;
+  piBootLog.lastN = n;
+  piBootLog.lastStage = stage;
+  return true;
+}
+
+function logPiShellReady(restored) {
+  if (WORKER_MODE || piBootLog.shellReadyLogged) return;
+  piBootLog.shellReadyLogged = true;
+  if (!pi || (mode !== PI_LINUX_MODE && mode !== PI_LINUX_SMP_MODE)) return;
+  const prev = term.textContent || '';
+  if (prev && !/\n$/.test(prev)) appendTermNode(document.createTextNode('\n')); // start on a fresh line
+  const line = document.createElement('span');
+  line.className = 'pi-boot-line';
+  line.appendChild(document.createTextNode('[pi3 boot] shell ready ('));
+  const prompt = document.createElement('span');
+  prompt.className = 'pi-boot-prompt';
+  prompt.textContent = '~ #';
+  line.appendChild(prompt);
+  line.appendChild(document.createTextNode(')' + (restored ? ' — restored snapshot' : '') + '\n'));
+  appendTermNode(line);
 }
 
 function takeConsole() {
@@ -435,6 +510,7 @@ function takeConsole() {
       if (!piShellReady) {
         piShellReady = true;
         try { window.__pi3ShellReady = true; } catch (_) {}
+        logPiShellReady(false); // emulator-labelled line, not guest printk
         updatePiProgress(stats.emuMs > 0
           ? (stats.insns / stats.emuMs / 1000).toFixed(2) : '—');
       }
@@ -743,8 +819,12 @@ async function bootPiLinux() {
     out += `\n[pi-linux] kernel8.img @0x${entry.toString(16)} — n=${n} pc=0x${pc} fault=${fs} — executing on own core\n`;
     try { window.__piLinux = { n, pc, fault: f === undefined ? null : f }; } catch (_) {}
   } catch (_) {}
+  if (out) draw(out);
   updateStats();
-  return out ? draw(out) : undefined;
+  // First labelled emulator checkpoint (after the boot-banner line above).
+  logPiBootLine('kernel entry', stats.emuMs > 0
+    ? (stats.insns / stats.emuMs / 1000).toFixed(2) : '—', 0);
+  return undefined;
 }
 
 // M131 four-core Linux on our own core. Deliberately does NOT touch
@@ -816,8 +896,12 @@ async function bootPiLinuxSmp() {
       `n=${n} pc=0x${pc} fault=${fs} — 4 cores requested via DTB spin table\n`;
     try { window.__piLinuxSmp = { n, pc, fault: f, state: st }; } catch (_) {}
   } catch (_) {}
+  if (out) draw(out);
   updateStats();
-  return out ? draw(out) : undefined;
+  // First labelled emulator checkpoint (after the boot-banner line above).
+  logPiBootLine('kernel entry', stats.emuMs > 0
+    ? (stats.insns / stats.emuMs / 1000).toFixed(2) : '—', 0);
+  return undefined;
 }
 
 // ---- opt-in pi-linux worker session (?worker=1) -------------------------
@@ -1112,8 +1196,21 @@ function updateStats() {
     `<span><span class="k">emu</span> ${stats.emuMs.toFixed(2)}ms</span>` +
     `<span><span class="k">wall</span> ${wall.toFixed(2)}s</span>` +
     `<span><span class="k">chars</span> ${stats.chars}</span>`;
-  if (mode === PI_LINUX_MODE || mode === PI_LINUX_SMP_MODE) updatePiProgress(mips);
-  else if (piLinuxInfo) piLinuxInfo.hidden = true;
+  if (mode === PI_LINUX_MODE || mode === PI_LINUX_SMP_MODE) {
+    updatePiProgress(mips);
+    // Quiet boot: the progress panel has the live numbers; mirror a few of
+    // them into #term as labelled emulator notes so the console reads as
+    // alive. Stage changes log early (with a short gap), steady state at
+    // most once per 250M insns; both paths share the count/byte caps.
+    if (!piShellReady && !WORKER_MODE) {
+      const st = mode === PI_LINUX_SMP_MODE
+        ? piSmpBootStage(stats.insns) : piBootStage(stats.insns);
+      if (st.stage !== piBootLog.lastStage) {
+        logPiBootLine(st.stage, mips, PI_BOOT_LOG_TRANSITION_GAP);
+      }
+      logPiBootLine(st.stage, mips, PI_BOOT_LOG_INTERVAL);
+    }
+  } else if (piLinuxInfo) piLinuxInfo.hidden = true;
 }
 
 // ---- synchronous completion loops ----
@@ -1484,18 +1581,84 @@ function isRafKeyMode() {
     mode === 'rpikernel' || mode === PI_LINUX_MODE || mode === PI_LINUX_SMP_MODE;
 }
 
+// Paced input: busybox/PL011 has a 16-byte RX FIFO, so a pasted line (or a
+// multi-byte command button) must be trickled in, not pushed in one burst.
+function clearInputQueue() {
+  inputQueue.length = 0;
+  if (inputTimer) { clearTimeout(inputTimer); inputTimer = 0; }
+}
+function drainInputQueue() {
+  inputTimer = 0;
+  if (!isRafKeyMode() || !pi || runBtn.disabled) { inputQueue.length = 0; return; }
+  const c = inputQueue.shift();
+  if (c === undefined) return;
+  pushKey(c);
+  if (inputQueue.length) inputTimer = setTimeout(drainInputQueue, 28);
+}
+function feedInput(text, paced) {
+  if (!isRafKeyMode()) return false;
+  const bytes = [];
+  for (const ch of String(text)) {
+    const code = (ch === '\n' || ch === '\r') ? 13 : ch.charCodeAt(0);
+    if (code > 0xff) continue; // byte-oriented UART: skip non-Latin1 paste
+    bytes.push(code);
+  }
+  if (!bytes.length) return false;
+  if (!paced) {
+    for (const c of bytes) pushKey(c);
+    return true;
+  }
+  for (const c of bytes) {
+    if (inputQueue.length >= 4096) break; // bounded on a huge paste
+    inputQueue.push(c);
+  }
+  if (!inputTimer) inputTimer = setTimeout(drainInputQueue, 28);
+  return true;
+}
+
+// On-screen keys are mode-specific: HI/RPI/HELP/VER only make sense for the
+// tiny bare-metal guests; in Linux mode they are replaced with real commands.
+function syncOskForMode(sel) {
+  const linux = sel === PI_LINUX_MODE || sel === PI_LINUX_SMP_MODE;
+  document.querySelectorAll('.osk .bare-only').forEach((b) => { b.hidden = linux; });
+  document.querySelectorAll('.osk .linux-only').forEach((b) => {
+    b.hidden = !linux || (b.classList.contains('smp-only') && sel !== PI_LINUX_SMP_MODE);
+  });
+  const meta = document.getElementById('snapMeta');
+  if (meta && !linux) meta.textContent = 'run pi-linux or pi-linux-smp to save a VM snapshot';
+}
+
+// Busybox ash's line editor understands these ESC sequences (history,
+// cursor motion, home/end). They are only sent in rAF key modes.
+const ARROW_ESC = {
+  ArrowUp: '\x1b[A', ArrowDown: '\x1b[B', ArrowRight: '\x1b[C', ArrowLeft: '\x1b[D',
+  Home: '\x1b[H', End: '\x1b[F',
+};
+
 function handleKey(e) {
   if (!pi || runBtn.disabled) return;
   // M70 copyable terminal: never hijack browser shortcuts (Ctrl/⌘+C/X/V/A).
   // Before this, Ctrl+C arrived here as e.key==='c' and hit preventDefault()
   // below, so the browser copy never fired and the log felt uncopyable.
   if (e.ctrlKey || e.metaKey) return;
+  // Typing in a form control (snapshot name, selects) belongs to the form,
+  // never to the guest — otherwise Backspace cannot edit the name.
+  const tag = e.target && e.target.tagName;
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
   if (isRafKeyMode()) {
-    // Continuous rAF loop picks the key up at the next slice.
-    const c = e.key.length === 1 ? e.key.charCodeAt(0) : e.key === 'Enter' ? 13 : 0;
-    if (!c) return;
-    e.preventDefault();
-    pushKey(c);
+    // Continuous rAF loop picks the key up at the next slice. Backspace and
+    // Delete both send DEL (0x7f) — that is VERASE for busybox ash, so the
+    // guest really edits its own input line (we never touch #term here).
+    let c = 0;
+    let seq = null;
+    if (e.key.length === 1) c = e.key.charCodeAt(0);
+    else if (e.key === 'Enter') c = 13;
+    else if (e.key === 'Backspace' || e.key === 'Delete') c = 0x7f;
+    else if (ARROW_ESC[e.key]) seq = ARROW_ESC[e.key];
+    if (!c && !seq) return; // let the browser keep every other key
+    e.preventDefault(); // no back-navigation, no page scrolling
+    if (c) pushKey(c);
+    else feedInput(seq, false);
     return;
   }
   if (mode === SMP_MODE || mode === FB_MODE) return;
@@ -1513,18 +1676,20 @@ function handleKey(e) {
   draw(guestKey(c));
 }
 
-// On-screen keyboard: feed the same guestKey path as physical keys.
+// On-screen keyboard: feed the same guest input path as physical keys.
 function tapKeys(btn) {
   if (!pi || runBtn.disabled) return;
   if (isRafKeyMode()) {
     const action = btn.dataset.action;
-    const push = (c) => { pushKey(c); };
     if (action === 'enter') {
-      push(13);
+      pushKey(13);
     } else if (action === 'bs') {
-      push(0x7f);
+      pushKey(0x7f);
+    } else if (btn.dataset.cmd) {
+      // Command buttons type a real shell line, paced into the RX FIFO.
+      feedInput(btn.dataset.cmd + '\n', true);
     } else {
-      for (const ch of btn.dataset.keys) push(ch.charCodeAt(0));
+      for (const ch of btn.dataset.keys || '') push(ch.charCodeAt(0));
     }
     term.focus();
     return;
@@ -1574,6 +1739,10 @@ async function run() {
   postBootJit = false;
   consoleTail = '';
   piShellReady = false;
+  resetPiBootLog();
+  clearInputQueue();
+  syncOskForMode(progSel.value);
+  if (progSel.value === PI_LINUX_MODE || progSel.value === PI_LINUX_SMP_MODE) await refreshSnapList();
   smpStartedAnnounced = false;
   smpSnapReady = false;
   smpSnapNote = '';
@@ -1835,6 +2004,26 @@ function pressGpioBtn(down) {
 }
 
 window.addEventListener('keydown', handleKey);
+
+// Paste goes into the GUEST, never into #term.textContent. In rAF key modes
+// we preventDefault (no DOM insertion) and trickle the clipboard bytes into
+// the PL011 RX FIFO at ~28 ms/byte. Ctrl/Cmd+V is still a browser shortcut
+// (handleKey returns early for modifiers); the paste event itself is what we
+// consume here. Non-rAF guests keep their original DOM/keyboard behaviour.
+function handlePaste(e) {
+  if (e.defaultPrevented || !isRafKeyMode()) return;
+  const t = e.target;
+  if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT')) return;
+  const text = e.clipboardData ? e.clipboardData.getData('text') : '';
+  if (!text) return;
+  e.preventDefault();
+  if (feedInput(text, true)) {
+    setStatus('pasted ' + JSON.stringify(text.replace(/\s+/g, ' ').slice(0, 40)) +
+      ' into the guest (' + text.length + ' chars, paced)');
+  }
+}
+term.addEventListener('paste', handlePaste);
+document.addEventListener('paste', handlePaste);
 term.addEventListener('click', () => term.focus());
 document.querySelectorAll('.osk button').forEach((btn) =>
   btn.addEventListener('click', () => tapKeys(btn))
@@ -1910,17 +2099,99 @@ try {
   });
 } catch (_) {}
 
-// Whole-VM snapshot buttons (pi-linux only). Restore skips the cold boot;
-// the status line labels the session as RESTORED, never as a cold boot.
-// pi-linux-smp participates ONLY if the core actually exports the snapshot
-// API on PiEmu4 (it does not in this build — see bootPiLinuxSmp's note).
+// Whole-VM snapshots: multiple named stores in IndexedDB (globalThis.Pi3Snap).
+// Restore skips the cold boot; the status line always labels it RESTORED.
+// Works for pi-linux and pi-linux-smp whenever the core exports the API.
 function linuxSnapReady() {
   return !!pi && (mode === PI_LINUX_MODE || mode === PI_LINUX_SMP_MODE) &&
     typeof pi.save_snapshot === 'function' &&
     typeof pi.restore_snapshot === 'function';
 }
+// Legacy key kept for the original Save/Restore/Forget flow (and its E2E):
+// a new named save also writes this alias so old callers keep working.
 function linuxSnapKey() {
   return mode === PI_LINUX_SMP_MODE ? 'pi-linux-smp-shell' : 'pi-linux-shell';
+}
+const snapNameEl = document.getElementById('snapName');
+const snapListEl = document.getElementById('snapList');
+const snapMetaEl = document.getElementById('snapMeta');
+// Pi3Snap.meta(name) reads the WHOLE blob out of IndexedDB (tens of MB), so
+// cache what we know from Save and enrich only the selected row lazily.
+const snapMetaCache = new Map();
+function defaultSnapName() {
+  const d = new Date();
+  const p = (n) => String(n).padStart(2, '0');
+  return 'shell-' + d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) +
+    '-' + p(d.getHours()) + p(d.getMinutes()) + p(d.getSeconds());
+}
+function fmtSnapSize(bytes) {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '';
+  if (bytes >= 1048576) return (bytes / 1048576).toFixed(1) + ' MB';
+  if (bytes >= 1024) return (bytes / 1024).toFixed(1) + ' KB';
+  return bytes + ' B';
+}
+function fmtSnapDate(ms) {
+  if (!Number.isFinite(ms) || ms <= 0) return '';
+  const d = new Date(ms);
+  return d.toISOString().slice(0, 16).replace('T', ' ');
+}
+function snapMetaText(name, meta) {
+  const bits = [name];
+  if (meta && fmtSnapSize(meta.size)) bits.push(fmtSnapSize(meta.size));
+  if (meta && fmtSnapDate(meta.savedAt)) bits.push(fmtSnapDate(meta.savedAt));
+  return bits.join(' · ');
+}
+// Add size/date to ONE row when we don't have it cached. Non-blocking: the
+// dropdown itself must appear immediately after Save/Delete/reload.
+async function enrichSnapMeta(name) {
+  if (!name || snapMetaCache.has(name)) return;
+  let meta = null;
+  try { meta = await globalThis.Pi3Snap.meta(name); } catch (_) {}
+  if (!meta || !meta.size) return;
+  snapMetaCache.set(name, meta);
+  const opt = snapListEl && Array.from(snapListEl.options).find((o) => o.value === name);
+  if (opt) opt.textContent = snapMetaText(name, meta);
+  if (snapMetaEl && snapListEl.value === name) {
+    snapMetaEl.textContent = snapListEl.options.length +
+      (snapListEl.options.length === 1 ? ' snapshot' : ' snapshots') +
+      ' · selected ' + snapMetaText(name, meta);
+  }
+}
+async function refreshSnapList(selected) {
+  if (!snapListEl || !globalThis.Pi3Snap) return;
+  let names = [];
+  try { names = await globalThis.Pi3Snap.list(); } catch (_) { names = []; }
+  names = Array.isArray(names) ? names.slice() : [];
+  const legacy = linuxSnapKey();
+  // The legacy alias is an internal compatibility record: display it only
+  // when it is the ONLY snapshot (older bundles / old saved flows).
+  const shown = names.filter((n) => n !== legacy || names.filter((x) => x !== legacy).length === 0);
+  snapListEl.textContent = '';
+  if (!shown.length) {
+    const opt = document.createElement('option');
+    opt.value = '';
+    opt.textContent = 'no snapshots saved';
+    snapListEl.appendChild(opt);
+    if (snapMetaEl) snapMetaEl.textContent = 'no snapshots saved yet — press Save VM';
+    return;
+  }
+  for (const name of shown) {
+    const opt = document.createElement('option');
+    opt.value = name;
+    opt.textContent = snapMetaText(name, snapMetaCache.get(name) || null);
+    snapListEl.appendChild(opt);
+  }
+  const want = selected && shown.includes(selected) ? selected
+    : (names.includes(legacy) && shown.includes(legacy) ? legacy : shown[0]);
+  snapListEl.value = want;
+  if (snapMetaEl) {
+    snapMetaEl.textContent = shown.length + (shown.length === 1 ? ' snapshot' : ' snapshots') +
+      ' · selected ' + snapMetaText(want, snapMetaCache.get(want) || null);
+  }
+  if (!snapMetaCache.has(want)) enrichSnapMeta(want); // fire-and-forget
+}
+function currentSnapName() {
+  return (snapListEl && snapListEl.value) || linuxSnapKey();
 }
 try {
   document.getElementById('saveSnap').addEventListener('click', async () => {
@@ -1931,9 +2202,16 @@ try {
           : 'run pi-linux first');
         return;
       }
+      const name = (snapNameEl && snapNameEl.value.trim()) || defaultSnapName();
+      if (snapNameEl) snapNameEl.value = name;
       const blob = pi.save_snapshot();
+      const savedAt = Date.now();
+      await globalThis.Pi3Snap.save(name, blob);
+      snapMetaCache.set(name, { size: blob.length, savedAt });
+      // Keep the original bare Save/Restore flow working too.
       await globalThis.Pi3Snap.save(linuxSnapKey(), blob);
-      setStatus(`saved VM snapshot (${blob.length} bytes) — Restore VM skips the cold boot`);
+      setStatus(`saved VM snapshot "${name}" (${fmtSnapSize(blob.length)}) — Restore VM skips the cold boot`);
+      await refreshSnapList(name);
     } catch (e) { setStatus('Save VM failed: ' + (e && e.message || e)); }
   });
   document.getElementById('loadSnap').addEventListener('click', async () => {
@@ -1944,7 +2222,9 @@ try {
           : 'run pi-linux first');
         return;
       }
-      const blob = await globalThis.Pi3Snap.load(linuxSnapKey());
+      const name = currentSnapName();
+      let blob = await globalThis.Pi3Snap.load(name);
+      if (!blob && name !== linuxSnapKey()) blob = await globalThis.Pi3Snap.load(linuxSnapKey());
       if (!blob) { setStatus('no VM snapshot saved yet'); return; }
       pi.restore_snapshot(blob);
       stats.insns = Number(pi.insns());
@@ -1954,18 +2234,34 @@ try {
       // mistaken for a throughput spike.
       piShellReady = true;
       try { window.__pi3ShellReady = true; } catch (_) {}
+      logPiShellReady(true); // labelled emulator note, not guest printk
       piRate = { insns: stats.insns, ms: performance.now(), ips: 0 };
       // A restored VM is already at `~ #`, so it can use the JIT straight
       // away (no cold-boot trajectory to protect).
       const jitOn = enablePostBootJit('restore');
-      setStatus('RESTORED VM — cold boot skipped (not a cold boot)' +
+      setStatus(`RESTORED VM "${name}" — cold boot skipped (not a cold boot)` +
         (jitOn ? ' — post-boot JIT active' : ''));
       updateStats();
     } catch (e) { setStatus('Restore VM failed: ' + (e && e.message || e)); }
   });
+  document.getElementById('deleteSnap').addEventListener('click', async () => {
+    try {
+      const name = snapListEl && snapListEl.value;
+      if (!name) { setStatus('no snapshot selected to delete'); return; }
+      await globalThis.Pi3Snap.clear(name);
+      snapMetaCache.delete(name);
+      // Drop the compatibility alias with its named snapshot.
+      if (name !== linuxSnapKey()) await globalThis.Pi3Snap.clear(linuxSnapKey());
+      setStatus(`deleted VM snapshot "${name}"`);
+      await refreshSnapList();
+    } catch (e) { setStatus('Delete VM failed: ' + (e && e.message || e)); }
+  });
   document.getElementById('resetSnap').addEventListener('click', async () => {
     try { await globalThis.Pi3Snap.clear(linuxSnapKey()); } catch (_) {}
     setStatus('VM snapshot forgotten');
+    await refreshSnapList();
   });
 } catch (_) {}
+if (snapNameEl && !snapNameEl.value) snapNameEl.value = defaultSnapName();
+refreshSnapList();
 run();

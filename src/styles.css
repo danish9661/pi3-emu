@@ -36,12 +36,28 @@ h1 {
   padding: 12px;
   margin: 0 0 12px;
   white-space: pre-wrap;
-  word-break: break-all;
+  /* Kernel lines must not be chopped mid-word: break at spaces first, and
+     only fall back to an arbitrary break for a single over-long token.
+     (word-break: break-all used to split "Ubuntu 13.3.0-6/Gubun tu2-24.04"
+     in the middle of a word on a narrow page.) */
+  overflow-wrap: anywhere;
+  word-break: normal;
   /* M70 copyable terminal: explicit text selection (was unselectable in
      some browsers because #term is a focus-click target for key input). */
   user-select: text;
   -webkit-user-select: text;
   cursor: text;
+}
+
+/* Emulator-generated boot notes (never guest printk text): muted blue,
+   with a green `~ #` on the shell-ready line so the prompt stands out. */
+.pi-boot-line {
+  color: #6f9fc4;
+}
+
+.pi-boot-prompt {
+  color: #7fd1a0;
+  font-weight: 600;
 }
 
 .bar {
@@ -259,6 +275,33 @@ button:disabled {
   font-size: 14px;
   padding: 8px 14px;
   min-width: 48px;
+}
+
+/* Mode-specific on-screen keys: bare-metal shortcuts in the small guests,
+   real shell commands in pi-linux / pi-linux-smp. [hidden] must win over
+   the button styling above. */
+.osk button[hidden] {
+  display: none;
+}
+
+#snapbar {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+#snapbar[hidden] {
+  display: none;
+}
+
+#snapList {
+  max-width: 22ch;
+}
+
+.snap-meta {
+  color: #7f8c99;
+  font-size: 11px;
 }
 
 .osk button.k:active {

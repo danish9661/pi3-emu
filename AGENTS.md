@@ -3192,6 +3192,14 @@ User task: reduce guest instructions to `~ #` by execution, editing only
   window, not the initcall itself. Always check the console lines inside
   the window before blacklisting.
 
+### M135 — browser UX: labelled boot log, keyboard/paste, named snapshots (DONE, uncommitted)
+
+- `src/main.js`/`index.html`/`src/styles.css`: pi-linux and pi-linux-smp now append clearly-labelled `[pi3 boot] stage=… insns=… pc=… mips=…` lines (max 40, console capped ~3 KB), plus `[pi3 boot] shell ready (~ #)`; no fake kernel printk and no bootargs change. This fixes the "progress bar moves but terminal is empty" complaint caused by `loglevel=1`.
+- Keyboard: rAF modes accept Backspace/Delete (`0x7f`) and arrows/Home/End ESC sequences; Ctrl/Meta shortcuts still pass through for copy. Paste is trickled into the PL011 RX FIFO at 28 ms/byte (bounded queue), never into DOM text; form fields excluded. Copy Log still copies the full log. Bare-metal key path unchanged.
+- Linux/SMP modes hide the bare-metal HI/RPI/HELP/VER buttons and expose `ls`, `uname -a` (and `cat /proc/cpuinfo` on SMP — note `init=/bin/sh` has no `/proc` mounted, so that command legitimately fails). `#term` wraps at word boundaries instead of chopping mid-word; prompt span coloured.
+- Named snapshots: input + dropdown with size/timestamp metadata (`Pi3Snap.meta`), Save/Restore/Delete/Forget, empty-list message, RESTORED labels; legacy alias keys are still written so `test/snapshot-browser.mjs` keeps working.
+- Verified by execution on a fresh build: `pw-pi-linux` 8/8, `pw-verify` 29/29, `test/snapshot-browser.mjs` cold prompt **54.8 s** (M134 win), restore **2.72 s**; custom single-core E2E 25/25 and SMP E2E 17/17 (typed echo, Backspace edit, paste, Ctrl+C/Copy Log, named save/load/delete, zero page errors). `vite build` clean.
+
 ## Key risks (M49: unicorn retired — the first two risks below are closed)
 
 - ~~Core patch (Phase 1) is the big unknown~~ CLOSED by the M49 removal:
