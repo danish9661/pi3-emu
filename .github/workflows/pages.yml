@@ -12,7 +12,10 @@ permissions:
 
 concurrency:
   group: pages
-  cancel-in-progress: true
+  # Do not cancel a running deploy: deploy-pages@v4 then cannot find its
+  # freshly uploaded github-pages artifact ("Fetching artifact metadata
+  # failed") when the next push starts a new run.
+  cancel-in-progress: false
 
 jobs:
   build:
