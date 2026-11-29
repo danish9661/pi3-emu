@@ -49,6 +49,15 @@ jobs:
 
       - run: npm run build
 
+      # The precomputed shell snapshot is a committed 46.7 MB asset. Regenerate
+      # it from the wasm core just built above and prove it is byte-identical
+      # to the shipped blob: the script compares size, SHA-256, fingerprint and
+      # core rev against public/snapshots/manifest.json and FAILS on any drift
+      # (stale core, changed guest blobs/tunables, or a tampered asset). The
+      # check writes nothing, so the committed blob stays the shipped one.
+      - name: Verify default snapshot is reproducible
+        run: PI3_SNAP_CHECK=1 node scripts/make-default-snapshot.mjs
+
       - uses: actions/configure-pages@v5
 
       - uses: actions/upload-pages-artifact@v3

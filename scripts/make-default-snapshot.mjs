@@ -13,14 +13,23 @@
 // Why a build rev in the manifest: the core's fingerprint covers the
 // kernel/DTB/initrd/RAM size/IPS/quiet flag/format version/core count, but
 // NOT changes to pi-cpu itself (M133). The manifest therefore records the
-// git revision of the built wasm; main.js only uses the blob when that rev
-// matches the one Vite baked into the bundle. A mismatch falls back to a
-// normal cold boot, which is always correct, just slower.
+// explicit snapshot-format rev in scripts/snapshot-rev.txt (the same one Vite
+// bakes into the bundle); main.js only uses the blob when that rev matches.
+// A mismatch falls back to a normal cold boot, which is always correct.
 //
-// Usage:  node scripts/make-default-snapshot.mjs
+// Reproducibility / CI: the manifest also carries the blob's SHA-256, byte
+// length, build fingerprint and rev. `PI3_SNAP_CHECK=1` regenerates the blob
+// in memory and asserts all four against the COMMITTED manifest/blob; it
+// writes nothing and fails loudly on any mismatch. The Pages workflow runs
+// that check after building the wasm core, so a stale or non-reproducible
+// shipped snapshot breaks CI instead of silently booting from old bytes.
+//
+// Usage:  node scripts/make-default-snapshot.mjs             (regenerate)
+//         PI3_SNAP_CHECK=1 node scripts/make-default-snapshot.mjs  (verify)
 // Env:    PI3_SNAP_BUDGET  (default 600000000 guest instructions)
 // Fails LOUDLY (non-zero exit) if the prompt never appears, the guest
 // faults, or the produced blob fails its header/fingerprint checks.
+import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -43,6 +52,7 @@ const SLICE = 4096;
 const LINUX_IPS = 26214400;
 const QUIET = true;
 const BUDGET = Number(process.env.PI3_SNAP_BUDGET || 600000000);
+const CHECK = process.env.PI3_SNAP_CHECK === '1';
 // Batch run() calls (one 1 M-instruction crossing). run_to() chunks at
 // set_slice(4096) internally, so the guest trajectory is identical.
 const STEP = SLICE * 256;
@@ -136,6 +146,41 @@ if (blobFp !== BigInt(expectedFp)) {
 }
 
 const rev = buildRev();
+const digest = createHash('sha256').update(blob).digest('hex');
+
+if (CHECK) {
+  // CI mode: regenerate in memory, then prove the SHIPPED asset is exactly
+  // this blob. Never write here — a read-only check is safe to run on a
+  // checked-out tree. Compare all four manifest fields the browser and the
+  // snapshot loader rely on, plus manifest-vs-blob self consistency.
+  let committed;
+  let shipped;
+  try {
+    committed = JSON.parse(readFileSync(MANIFEST_PATH, 'utf8'));
+    shipped = readFileSync(BLOB_PATH);
+  } catch (e) {
+    die(`cannot read committed snapshot asset: ${e.message}`);
+  }
+  const shippedDigest = createHash('sha256').update(shipped).digest('hex');
+  const checks = [
+    ['regenerated digest vs shipped blob', digest, shippedDigest],
+    ['manifest sha256', committed.sha256, digest],
+    ['manifest bytes', committed.bytes, blob.length],
+    ['manifest fingerprint', committed.fingerprint, String(expectedFp)],
+    ['manifest coreRev', committed.coreRev, rev],
+    ['manifest blob name', committed.blob, BLOB_NAME],
+    ['shipped blob digest vs manifest', shippedDigest, committed.sha256],
+  ];
+  const bad = checks.filter(([, a, b]) => a !== b);
+  if (bad.length) {
+    for (const [label, a, b] of bad) console.error(`  ${label}: committed=${a} regenerated=${b}`);
+    die('default snapshot is not reproducible / manifest does not match the shipped blob');
+  }
+  console.log(`prompt at n=${insnsAtPrompt} (${((Date.now() - started) / 1000).toFixed(1)} s generation)`);
+  console.log(`REPRODUCIBLE: ${BLOB_NAME} sha256=${digest} bytes=${blob.length} fingerprint=${expectedFp} coreRev=${rev}`);
+  process.exit(0);
+}
+
 mkdirSync(OUT_DIR, { recursive: true });
 writeFileSync(BLOB_PATH, blob);
 writeFileSync(MANIFEST_PATH, JSON.stringify({
@@ -144,10 +189,11 @@ writeFileSync(MANIFEST_PATH, JSON.stringify({
   insnsAtPrompt,
   blob: BLOB_NAME,
   bytes: blob.length,
+  sha256: digest,
   ips: LINUX_IPS,
   slice: SLICE,
 }, null, 2) + '\n');
 
 console.log(`prompt at n=${insnsAtPrompt} (${((Date.now() - started) / 1000).toFixed(1)} s generation)`);
-console.log(`wrote ${BLOB_PATH} (${(blob.length / 1048576).toFixed(1)} MB)`);
+console.log(`wrote ${BLOB_PATH} (${(blob.length / 1048576).toFixed(1)} MB) sha256=${digest}`);
 console.log(`wrote ${MANIFEST_PATH} (coreRev=${rev})`);

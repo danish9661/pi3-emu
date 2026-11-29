@@ -54,6 +54,11 @@
 //!   them at their defaults, so this does not affect restore-to-shell.
 //! * `AF` permission checking is not enabled in the core; nothing to do
 //!   here. Everything else in Cpu/Bus is carried verbatim.
+//! * FIELD CENSUS: [`snapshot_schema`] forces every field of the serialized
+//!   structs to be classified `save` or `skip("reason")` at compile time
+//!   (sbc-emu `snap_struct!` discipline). Adding a field without classifying
+//!   it is a compile error; the generated `*_FIELDS` consts are the
+//!   machine-readable schema. This changes NO bytes on the wire.
 
 use crate::runner::{Runner, Runner4};
 use crate::{Bus, Cpu, Fault};
@@ -127,6 +132,416 @@ const S_CORES: u32 = 5;
 const CAP_BYTES: usize = 512 * 1024 * 1024;
 const CAP_SECTORS: usize = 65536;
 const CAP_ITEMS: usize = 1 << 20;
+
+// ---------------------------------------------------------------------------
+// EXHAUSTIVE FIELD CENSUS (sbc-emu `snap_struct!` discipline)
+// ---------------------------------------------------------------------------
+/// Map a field classification to its documented reason. `skip` REQUIRES a
+/// reason literal: a bare `skip` (or a typo like `sav`) fails to match any
+/// arm, so every non-saved field must say WHY it is not in the blob.
+macro_rules! snap_class {
+    (save) => { "saved" };
+    (skip($reason:literal)) => { concat!("skipped: ", $reason) };
+}
+
+/// Declarative field census for a serialized struct. Every field must appear
+/// EXACTLY once as `save` (carried by the v3 wire format — S_CPU/S_BUS/S_RAM/
+/// S_RUN/S_CORES) or `skip("reason")` (deliberately not guest state). The
+/// default arm destructures WITHOUT `..`: adding a field to Bus/Cpu/Runner4
+/// without classifying it here is a COMPILE ERROR (E0027). `#[cfg]` entries
+/// keep the wasm-only JIT uTLB / native-only Cranelift fields honest in both
+/// builds. The generated `$schema` const is the machine-readable form of this
+/// same census (pinned by the round-trip test).
+///
+/// `Runner` is defined in the sibling `runner` module and has private resume
+/// fields that this module cannot name in a pattern; it uses the `@shadow`
+/// arm below (all fields still classified in the const) plus a layout
+/// tripwire. No wire bytes change — this is a compile-time discipline only.
+macro_rules! snapshot_schema {
+    ($chk:ident, $schema:ident, $ty:ident => {
+        $( $(#[$cfg:meta])? $f:ident : $cls:ident $(($reason:literal))? ),* $(,)?
+    }) => {
+        #[allow(dead_code)]
+        fn $chk(v: &$ty) {
+            // Exhaustive by construction — never add `..` here.
+            let $ty { $( $(#[$cfg])? $f, )* } = v;
+            $( $(#[$cfg])? let _ = ($f, snap_class!($cls $(($reason))?)); )*
+        }
+        #[allow(dead_code)]
+        pub const $schema: &[(&str, &str)] = &[
+            $( $(#[$cfg])? (stringify!($f), snap_class!($cls $(($reason))?)), )*
+        ];
+    };
+    // Shadow arm: for structs with fields private to another module. Rust
+    // forbids NAMING a private field in a pattern even with `..`, so the
+    // pattern list holds only accessible fields while the `schema` list
+    // classifies ALL fields (including the private ones). A layout tripwire
+    // (below) fails the build when the struct grows so a new field must be
+    // added to both lists.
+    (@shadow $chk:ident, $schema:ident, $ty:ident => {
+        pattern: { $( $(#[$pcfg:meta])? $pf:ident ),* $(,)? },
+        schema: {
+            $( $(#[$cfg:meta])? $f:ident : $cls:ident $(($reason:literal))? ),* $(,)?
+        }
+    }) => {
+        #[allow(dead_code)]
+        fn $chk(v: &$ty) {
+            // Accessible fields are consumed here; the `..` covers fields
+            // private to the type's own module (classified in `$schema`).
+            let $ty { $( $(#[$pcfg])? $pf, )* .. } = v;
+            $( $(#[$pcfg])? let _ = $pf; )*
+        }
+        #[allow(dead_code)]
+        pub const $schema: &[(&str, &str)] = &[
+            $( $(#[$cfg])? (stringify!($f), snap_class!($cls $(($reason))?)), )*
+        ];
+    };
+}
+
+snapshot_schema!(check_cpu_fields, CPU_FIELDS, Cpu => {
+    x: save,
+    sp: save,
+    pc: save,
+    q: save,
+    vbar_el1: save,
+    daif: save,
+    elr_el1: save,
+    spsr_el1: save,
+    spsr_el2: save,
+    elr_el2: save,
+    sp_el1: save,
+    cur_el: save,
+    spsr_el2_msrd: save,
+    sp_el0: save,
+    hwatch: save,
+    htrace: save,
+    tpidr_el1: save,
+    tpidrro_el0: save,
+    tpidr_el0: save,
+    excl_addr: save,
+    excl_val: save,
+    excl_size: save,
+    excl_valid: save,
+    esr_el1: save,
+    far_el1: save,
+    abort_pending: save,
+    n: save,
+    z: save,
+    c: save,
+    v: save,
+    fpsr_cum: save,
+    core_id: save,
+    mpidr: save,
+});
+
+snapshot_schema!(check_bus_fields, BUS_FIELDS, Bus => {
+    mem: save,
+    console: save,
+    linux_mode: save,
+    linux_quiet: save,
+    linux_smp_bootargs: save,
+    bootargs_text: save,
+    ncores: save,
+    active_core: save,
+    tmr_mem: save,
+    vt_ips: save,
+    vt_us: save,
+    tmr_compares: save,
+    tmr_pending: save,
+    tmr_crossed: save,
+    tmr_last_cs: save,
+    tmr_done: save,
+    gpio_in: save,
+    gpio_prev_in: save,
+    gpio_out: save,
+    gpio_eds: save,
+    gpio_fsel: save,
+    gpio_en: save,
+    ic_en0: save,
+    ic_en1: save,
+    ic_en2: save,
+    irq_ret_pending: save,
+    uart0_cr: save,
+    uart0_lcrh: save,
+    uart0_ibrd: save,
+    uart0_fbrd: save,
+    uart0_imsc: save,
+    uart0_rx: save,
+    mmio_census: save,
+    census_uart: save,
+    census_tmr: save,
+    census_gpio: save,
+    census_ic: save,
+    census_mbox: save,
+    census_sd: save,
+    census_local: save,
+    census_miniuart: save,
+    census_i2c: save,
+    census_spi: save,
+    census_pwm: save,
+    census_smp: save,
+    census_mmu: save,
+    census_misc: save,
+    mmu_sctlr: save,
+    mmu_tcr: save,
+    mmu_ttbr0: save,
+    mmu_ttbr1: save,
+    mmu_mair: save,
+    par_el1: save,
+    tlb_tag: save,
+    tlb_tgen: save,
+    tlb_pa: save,
+    tlb_ap: save,
+    tlb_gen: save,
+    #[cfg(target_arch = "wasm32")] jit_utlb_gen: save,
+    #[cfg(target_arch = "wasm32")] jit_utlb_tag: save,
+    #[cfg(target_arch = "wasm32")] jit_utlb_delta: save,
+    cpu_el: save,
+    cntpct: save,
+    cntp_cval: save,
+    cntp_ctl: save,
+    cntp_istatus: save,
+    cntp_fired: save,
+    cntv_cval: save,
+    cntv_ctl: save,
+    vt_us_f: save,
+    sd_arg: save,
+    sd_cmd: save,
+    sd_resp0: save,
+    sd_stage: save,
+    sd_irpt: save,
+    sd_disk: save,
+    sd_done: save,
+    uart1_back: save,
+    uart1_enabled: save,
+    uart1_line_start: save,
+    rng_ctrl: save,
+    mio_last: save,
+    rng_avail: save,
+    rng_seed: save,
+    therm_ctl: save,
+    uart25_back: save,
+    uart25_enabled: save,
+    usb_done: save,
+    usb_glb: save,
+    usb_hreg0: save,
+    usb_hch: save,
+    usb_frame: save,
+    usb_sof_ticks: save,
+    usb_hprt_conn: save,
+    usb_mac: save,
+    usb_link_up: save,
+    usb_rx: save,
+    usb_tx: save,
+    usb_setup: save,
+    usb_setup_valid: save,
+    usb_loopback: save,
+    i2c_back: save,
+    i2c_pub_c: save,
+    i2c_pub_s: save,
+    spi_pub_cs: save,
+    i2c_c: save,
+    i2c_sdone: save,
+    i2c_dlen: save,
+    i2c_addr: save,
+    i2c_counter: save,
+    i2c_reg: save,
+    i2c_resp: save,
+    i2c_fifo: save,
+    spi_tx: save,
+    spi_rx: save,
+    spi_cmd: save,
+    spi_ta: save,
+    spi_sdone: save,
+    spi_fifo: save,
+    spi_cs_dirty: save,
+    spi_done: save,
+    mbx_pending: save,
+    mbx_addr: save,
+    mbx_last_write: save,
+    mbx_pub_read: save,
+    mbx_pub_status: save,
+    mbx_cnf_irqen: save,
+    mbox_prev_live: save,
+    mbox_drain_log: save,
+    wwatch_on: save,
+    wwatch_pa: save,
+    wwatch_len: save,
+    wwatch_hits: save,
+    tlb_audit: save,
+    tlb_audit_mismatch: save,
+    local_timer_ctl0: save,
+    local_mbox_ctl0: save,
+    local_gpu_routing: save,
+    fb_w: save,
+    fb_h: save,
+    fb_depth: save,
+    fb_pitch: save,
+    fb_ready: save,
+    dma_back: save,
+    dma_en_back: save,
+    dma_end: save,
+    dma_int: save,
+    dma_end_ch: save,
+    dma_int_ch: save,
+    dma_ack_ch: save,
+    dma_last_cs: save,
+    dma_last_cs_ch: save,
+    dma_chains_run: save,
+    dma_sdhost_hits: save,
+    pio_read_words: skip("PI3_PIOSTAT diagnostic counters, not live guest state"),
+    pio_write_words: skip("PI3_PIOSTAT diagnostic counters, not live guest state"),
+    pio_read_first_n: skip("PI3_PIOSTAT diagnostic counters, not live guest state"),
+    pio_read_last_n: skip("PI3_PIOSTAT diagnostic counters, not live guest state"),
+    pio_write_first_n: skip("PI3_PIOSTAT diagnostic counters, not live guest state"),
+    pio_write_last_n: skip("PI3_PIOSTAT diagnostic counters, not live guest state"),
+    dma_sd_read_words: skip("PI3_PIOSTAT diagnostic counters, not live guest state"),
+    dma_sd_write_words: skip("PI3_PIOSTAT diagnostic counters, not live guest state"),
+    dma_last_dst_sample: save,
+    dma_last_dst_magic: save,
+    dma_trace: save,
+    mmu_ctl_cell: save,
+    mmu_done_cell: save,
+    mmu_loose: save,
+    smp_mem: save,
+    sdh_cmd: save,
+    sdh_cmdarg: save,
+    sdh_status: save,
+    sdh_rsp: save,
+    sdh_cfg: save,
+    sdh_edm: save,
+    sdh_vdd: save,
+    sdh_hbct: save,
+    sdh_hblc: save,
+    sdh_fifo: save,
+    sdh_fifo_pos: save,
+    sdh_fifo_len: save,
+    sdh_datacnt: save,
+    sdh_app_cmd: save,
+    sdh_ocr_ready: save,
+    sdh_read_active: save,
+    sdh_read_sec: save,
+    sdh_read_off: save,
+    sdh_prefill_skip: save,
+    sdh_write_active: save,
+    sdh_write_sec: save,
+    sdh_write_off: save,
+    sdh_write_buf: save,
+    sdh_shadow_sec: save,
+    sdh_shadow_len: save,
+    sdh_shadow_buf: save,
+    sdh_write_done: save,
+    sdh_storm_watch: save,
+    sdh_storm_count: save,
+    sdh_storm_n: save,
+    sdh_storm_pc: save,
+    sdh_chunk_n: save,
+    sdh_chunk_pc: save,
+    exc_n: save,
+    cpu_pc: save,
+    pwm_back: save,
+    pwm_ctl: save,
+    pwm_last_ctl: save,
+    pwm_fifo: save,
+    pwm_ring: save,
+    pwm_drained: save,
+    mmu_sctlr_bank: save,
+    mmu_tcr_bank: save,
+    mmu_ttbr0_bank: save,
+    mmu_ttbr1_bank: save,
+    mmu_mair_bank: save,
+    par_el1_bank: save,
+    mmu_loose_bank: save,
+    tlb_tag_bank: save,
+    tlb_tgen_bank: save,
+    tlb_pa_bank: save,
+    tlb_ap_bank: save,
+    tlb_gen_bank: save,
+    cpu_el_bank: save,
+    cntp_cval_bank: save,
+    cntp_ctl_bank: save,
+    cntp_istatus_bank: save,
+    cntp_fired_bank: save,
+    cntv_cval_bank: save,
+    cntv_ctl_bank: save,
+    local_timer_ctl_bank: save,
+    local_mbox_ctl_bank: save,
+    irq_ret_pending_bank: save,
+    local_fiq_src_bank: save,
+    local_mailbox_bank: save,
+    excl_watch: save,
+    excl_invalidated: save,
+    #[cfg(target_arch = "wasm32")] jit_utlb: save,
+});
+
+snapshot_schema!(@shadow check_runner_fields, RUNNER_FIELDS, Runner => {
+    // Pattern: fields accessible from this module (private ones are in `schema`).
+    pattern: {
+        budget,
+        slice,
+        press1,
+        release1,
+        press2,
+        keybyte,
+        keyat,
+        key_done,
+        keys,
+        n,
+        fault,
+        irqs,
+        irq_pcs,
+        mbox_drains,
+        steps,
+        jumps,
+        #[cfg(not(target_arch = "wasm32"))] jit,
+        #[cfg(not(target_arch = "wasm32"))] jit_boundary,
+        #[cfg(target_arch = "wasm32")] wasm_chain,
+    },
+    schema: {
+    budget: save,
+    slice: save,
+    press1: save,
+    release1: save,
+    press2: save,
+    keybyte: save,
+    keyat: save,
+    key_done: save,
+    keys: save,
+    n: save,
+    fault: save,
+    irqs: save,
+    irq_pcs: save,
+    mbox_drains: save,
+    mbox_last_seen: skip("private resume fields: v3 emits reserved zero slots, not live values"),
+    mbox_daif_last: skip("private resume fields: v3 emits reserved zero slots, not live values"),
+    saved_pc: skip("private resume fields: v3 emits reserved zero slots, not live values"),
+    saved_daif: skip("private resume fields: v3 emits reserved zero slots, not live values"),
+    resume_armed: skip("private resume fields: v3 emits reserved zero slots, not live values"),
+    vector_pending: skip("private resume fields: v3 emits reserved zero slots, not live values"),
+    steps: save,
+    jumps: save,
+    #[cfg(not(target_arch = "wasm32"))] jit: skip("JIT cache, rebuilt from scratch on restore"),
+    #[cfg(not(target_arch = "wasm32"))] jit_nzcv: skip("JIT cache, rebuilt from scratch on restore"),
+    #[cfg(not(target_arch = "wasm32"))] jit_on: skip("JIT cache, rebuilt from scratch on restore"),
+    #[cfg(not(target_arch = "wasm32"))] jit_boundary: skip("JIT cache, rebuilt from scratch on restore"),
+    #[cfg(not(target_arch = "wasm32"))] jit_hits: skip("JIT cache, rebuilt from scratch on restore"),
+    #[cfg(target_arch = "wasm32")] wasm_jit: skip("JIT cache, rebuilt from scratch on restore"),
+    #[cfg(target_arch = "wasm32")] wasm_jit_on: skip("JIT cache, rebuilt from scratch on restore"),
+    #[cfg(target_arch = "wasm32")] wasm_chain: skip("JIT cache, rebuilt from scratch on restore"),
+    }
+});
+
+snapshot_schema!(check_runner4_fields, RUNNER4_FIELDS, Runner4 => {
+    runners: save,
+    cpus: save,
+    bus: save,
+    n: save,
+    budget: save,
+    slice: save,
+    started: save,
+    fault: save,
+});
+
 
 // ---------------------------------------------------------------------------
 // Little-endian writer (into a Vec<u8>; no allocation per field)
@@ -1160,6 +1575,11 @@ fn section(tag: u32, payload: Vec<u8>) -> Vec<u8> {
 /// EXACT v2 layout; only the header version/fingerprint changed. 4-core
 /// sessions use [`save4`] instead (v2 blobs reject in both paths).
 pub fn save(cpu: &Cpu, bus: &Bus, runner: &Runner, fingerprint: u64) -> Vec<u8> {
+    // Instantiate the compile-time exhaustive field census (no runtime cost):
+    // adding a Bus/Cpu/Runner field fails the build until it is classified.
+    check_cpu_fields(cpu);
+    check_bus_fields(bus);
+    check_runner_fields(runner);
     let mut body = Vec::new();
     body.extend_from_slice(&section(S_CPU, {
         let mut w = Vec::new(); put_cpu(&mut w, cpu); w
@@ -1180,6 +1600,10 @@ pub fn save(cpu: &Cpu, bus: &Bus, runner: &Runner, fingerprint: u64) -> Vec<u8> 
 /// active-core view, ONE sparse RAM copy) followed by S_CORES with every
 /// core's registers, Runner and banked Bus state.
 pub fn save4(r4: &Runner4, fingerprint: u64) -> Vec<u8> {
+    check_cpu_fields(&r4.cpus[0]);
+    check_bus_fields(&r4.bus);
+    check_runner_fields(&r4.runners[0]);
+    check_runner4_fields(r4);
     let mut body = Vec::new();
     body.extend_from_slice(&section(S_CPU, {
         let mut w = Vec::new(); put_cpu(&mut w, &r4.cpus[0]); w
@@ -1322,3 +1746,15 @@ pub fn restore4(
     if seen & need != need { return Err("snapshot missing a required section"); }
     Ok(())
 }
+
+// Runner layout tripwire. `Runner` lives in the sibling `runner` module and
+// several of its fields (the six private resume slots and the JIT caches) are
+// private to that module, so the exhaustive pattern in the `@shadow` census
+// cannot name them. Adding a field changes this size on at least one target
+// and fails the build until it is classified in `RUNNER_FIELDS` above. Update
+// both numbers when a deliberate layout change lands.
+#[cfg(not(target_arch = "wasm32"))]
+const _: [(); 11056] = [(); core::mem::size_of::<Runner>()];
+#[cfg(target_arch = "wasm32")]
+const _: [(); 304] = [(); core::mem::size_of::<Runner>()];
+const _: [(); 8] = [(); core::mem::align_of::<Runner>()];

@@ -4,6 +4,7 @@
   "insnsAtPrompt": 375390208,
   "blob": "pi-linux-shell.bin",
   "bytes": 49000851,
+  "sha256": "3892f82ab9740abe18d043b38d999788a40350c83107afb7d6345b8f66e6e19e",
   "ips": 26214400,
   "slice": 4096
 }

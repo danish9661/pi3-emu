@@ -3234,6 +3234,87 @@ The dominant post-boot shell fallback words are PAC/AUT hints (~40% of fallbacks
 - Tool research: `clif-to-wasm` exists (Apache-2.0-with-LLVM-exception, CLIF→wasm JIT) but has no published throughput numbers; wasm branch-hinting (Baseline, CheerpX 7–10%) is the only <5-day idea with a credible claim, expected 0–10% here; V8 `call_indirect` inlining could give 1–8%; JSPI/memory64/tail calls do not add MIPS. None credibly bridges ~35 → 60 MIPS on Linux.
 - Battery: smoke 25/25, fuzzer 1218/1218 both, simd 309/309, mmu-tlb 18/18, pw-pi-linux 8/8, snapshot E2E ok.
 
+### M141 — snapshot hardening: exhaustive field census + reproducible CI asset (DONE, uncommitted)
+
+Scope: `cpu/src/snapshot.rs`, `scripts/make-default-snapshot.mjs`,
+`.github/workflows/pages.yml`, `test/snapshot-roundtrip.mjs`, docs only
+(no lib.rs / wasm.rs / main.js touched; NO guest-visible change).
+
+**A. Exhaustive field census (sbc-emu `snap_struct!` discipline).**
+`snapshot.rs` now defines `snap_class!` + `snapshot_schema!` macros and
+invokes them for all four serialized structs (Bus 237 fields, Cpu 33,
+Runner 30, Runner4 8 = 308 classifications; 286 `save`, 22 `skip`).
+Every field is written once with `save` or `skip("reason")`:
+- `snap_class!` has NO arm for bare `skip` or a typo (`sav`), so a
+  skipped field without a reason is a compile error.
+- The default arm destructures `let Ty { field1, field2, ... } = v;`
+  with NO `..`: adding a field to Bus/Cpu/Runner4 fails compilation
+  (E0027) until it is listed and classified. `#[cfg]` entries cover the
+  wasm-only JIT uTLB and native-only Cranelift fields in both builds.
+- Runner lives in the sibling `runner` module; its six private resume
+  slots and JIT caches cannot be NAMED from snapshot.rs (E0451 even with
+  `..`). It uses the `@shadow` arm (accessible-field pattern + all 30
+  fields classified in the const) plus a compile-time layout tripwire
+  (`size_of::<Runner>()` == 11056 native / 304 wasm, align 8): a new
+  field changes the size and fails the build until classified. Honest
+  limitation: a new field that fits existing padding will not trip the
+  size check; classify it in `RUNNER_FIELDS` anyway.
+- Generated `CPU_FIELDS`/`BUS_FIELDS`/`RUNNER_FIELDS`/`RUNNER4_FIELDS`
+  consts are the machine-readable schema; `save()`/`save4()` call the
+  check functions so the gate is instantiated in every build.
+- Skipped-with-reason groups: 8 PI3_PIOSTAT diagnostic counters
+  (`pio_*_words`, `dma_sd_*_words`); 6 private resume fields (v3 emits
+  reserved width-stable zero slots, not live values); 8 Runner JIT cache fields
+  (rebuilt from scratch on restore). The 4 wasm uTLB fields are `save`. `mem` is `save` via the sparse
+  S_RAM section; `*_bank`/SMP bootargs are `save` via S_CORES.
+- **WIRE FORMAT UNCHANGED**: VERSION stays 3, no section/layout edit.
+  Regenerating the blob produced byte-identical bytes and the SAME
+  SHA-256 as the committed asset.
+
+**B. CI-built, checksummed default snapshot.** `make-default-snapshot.mjs`
+now hashes the blob with SHA-256 and writes `sha256` into
+`public/snapshots/manifest.json` alongside size/fingerprint/rev (plus
+the existing `insnsAtPrompt`/`ips`/`slice`). New `PI3_SNAP_CHECK=1`
+mode regenerates in memory, then asserts regenerated digest == shipped
+blob digest, manifest sha256/bytes/fingerprint/coreRev/blob-name all
+match, and the shipped blob matches its manifest; writes NOTHING and
+exits non-zero with a labelled diff on any mismatch. Verified: tampering
+the manifest sha256 failed with exit 1 and an explicit message.
+`.github/workflows/pages.yml` adds a step after `npm run build`:
+`PI3_SNAP_CHECK=1 node scripts/make-default-snapshot.mjs` — a stale or
+non-reproducible shipped asset now breaks Pages instead of silently
+booting old bytes. The committed 46.7 MB blob stays the shipped asset.
+
+**Committed asset facts (verified twice):** 49,000,851 bytes;
+SHA-256 `3892f82ab9740abe18d043b38d999788a40350c83107afb7d6345b8f66e6e19e`;
+fingerprint `9000482955402973680`; `coreRev=pi3-v2`;
+prompt at 375,390,208 insns.
+
+**Regenerate procedure (only when a deliberate guest-visible change
+happens — new kernel/rootfs, bootargs/tunables, or snapshot layout):**
+```
+bash build.sh                         # rebuild public/pi_cpu wasm + guests
+node scripts/make-default-snapshot.mjs   # rewrites blob + manifest (fresh sha256)
+PI3_SNAP_CHECK=1 node scripts/make-default-snapshot.mjs  # must print REPRODUCIBLE
+npx vite build
+```
+If the snapshot layout really changes, bump `VERSION` in snapshot.rs
+(and `scripts/snapshot-rev.txt` if the browser must reject old blobs),
+then regenerate — stale blobs reject cleanly by version/fingerprint.
+A core-only code change does NOT need regeneration (fingerprint covers
+blobs/IPS/quiet/version/ncores, not code), but CI's digest check WILL
+fail if that code change alters guest execution; when that is expected,
+regenerate and commit the new blob + manifest together.
+
+**Verification:** `cargo check -p pi-cpu --all-targets` +
+`cargo check -p pi-cpu --target wasm32-unknown-unknown` clean;
+`node test/snapshot-roundtrip.mjs` passes single-core + 4-core Node
+differentials, native SNAP4, and the new section 5 manifest integrity
+check (sha256/size/header fingerprint/version/rev); regeneration is
+byte-identical (`cmp` + digest); CHECK mode passes and fails loudly on
+tampering; `npx vite build` clean. Browser restore E2E (<5 s) to be run
+with `npx vite preview --port 5185` + `node test/snapshot-browser.mjs`.
+
 ## Key risks (M49: unicorn retired — the first two risks below are closed)
 
 - ~~Core patch (Phase 1) is the big unknown~~ CLOSED by the M49 removal:

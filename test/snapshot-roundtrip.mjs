@@ -12,7 +12,10 @@
  //      4-core Linux session (per-core registers, shared RAM, insns);
  //   4. if the native snap4 example is built, its stronger differential
  //      (all four cores explicitly released, byte-identical resumed
- //      trajectory) is executed and must print SNAP4 PASS.
+ //      trajectory) is executed and must print SNAP4 PASS;
+ //   5. the committed default-snapshot manifest matches the shipped blob
+ //      (size + SHA-256 + header fingerprint/version + rev), the same
+ //      invariants CI enforces with PI3_SNAP_CHECK=1.
  //
  // Build the Node module with:
  //   wasm-pack build cpu --target nodejs --out-dir .scratch/pi3snap-node
@@ -21,6 +24,7 @@
  //
  // Usage: node test/snapshot-roundtrip.mjs
  //        PI3_SNAP_NODE_DIR=/path/to/node-build node test/snapshot-roundtrip.mjs
+ import { createHash } from 'node:crypto';
  import { existsSync, readFileSync } from 'node:fs';
  import { createRequire } from 'node:module';
  import { execFileSync } from 'node:child_process';
@@ -286,6 +290,46 @@
    }
  } else {
    skip('native snap4 example not built (cargo build --release --example snap4)');
+ }
+
+ // ---- 5. committed default snapshot manifest (CI parity) -------------------
+ const MANIFEST = join(ROOT, 'public', 'snapshots', 'manifest.json');
+ const DEFAULT_BLOB = join(ROOT, 'public', 'snapshots', 'pi-linux-shell.bin');
+ if (!existsSync(MANIFEST) || !existsSync(DEFAULT_BLOB)) {
+   skip('committed default snapshot assets absent');
+ } else {
+   let mf;
+   try { mf = JSON.parse(readFileSync(MANIFEST, 'utf8')); }
+   catch (e) { die(`default snapshot manifest is not JSON: ${e.message}`); }
+   const blob = readFileSync(DEFAULT_BLOB);
+   const digest = createHash('sha256').update(blob).digest('hex');
+   if (mf.sha256 !== digest) {
+     problems.push(`default snapshot sha256: manifest=${mf.sha256} blob=${digest}`);
+   }
+   if (mf.bytes !== blob.length) {
+     problems.push(`default snapshot bytes: manifest=${mf.bytes} blob=${blob.length}`);
+   }
+   if (typeof mf.fingerprint !== 'string' || !/^\d+$/.test(mf.fingerprint)) {
+     problems.push(`default snapshot fingerprint: expected decimal u64, got ${JSON.stringify(mf.fingerprint)}`);
+   } else if (blob.length >= 48) {
+     const fp = blob.subarray(40, 48).readBigUInt64LE(0).toString();
+     if (fp !== mf.fingerprint) {
+       problems.push(`default snapshot fingerprint: manifest=${mf.fingerprint} header=${fp}`);
+     }
+     if (versionOf(blob) !== EXPECT_VERSION) {
+       problems.push(`default snapshot version: expected ${EXPECT_VERSION}, got ${versionOf(blob)}`);
+     }
+     if (String.fromCharCode(...blob.subarray(0, 8)) !== 'PI3SNAP1') {
+       problems.push('default snapshot magic is not PI3SNAP1');
+     }
+   }
+   if (!mf.coreRev || mf.coreRev === 'dev') {
+     problems.push(`default snapshot coreRev: ${JSON.stringify(mf.coreRev)}`);
+   }
+   if (mf.blob !== 'pi-linux-shell.bin') {
+     problems.push(`default snapshot blob name: ${JSON.stringify(mf.blob)}`);
+   }
+   console.log(`ok committed snapshot manifest: ${mf.bytes} B sha256=${mf.sha256}`);
  }
 
  if (problems.length) {
