@@ -1,13 +1,13 @@
 //! Wasm-emitting REGION JIT for pi-cpu (browser builds only).
 //!
 //! A hot backward-branch target is compiled into ONE wasm function holding up
-//! to 8 basic blocks / 64 guest instructions. Direct branches whose targets
+//! to 24 basic blocks / 256 guest instructions. Direct branches whose targets
 //! stay in the same 4K guest page become wasm `br` instructions between the
 //! blocks, so one call to the export executes many guest instructions instead
 //! of returning to JS at every loop back-edge. Anything outside the emittable
-//! subset calls `env.pi3_step_one`. GPR LDR/STR and X-pair LDP/STP go through
-//! the inline 128-entry uTLB (misses call `env.pi3_tlb_fill`, the authoritative
-//! walker); device / guarded / non-RAM accesses fall back to the interpreter.
+//! subset calls the interpreter's `pi3_step_raw`. GPR LDR/STR and X-pair LDP/
+//! STP go through the inline 128-entry uTLB (misses call `pi3_fill_raw`, the
+//! authoritative walker); device / guarded / non-RAM accesses fall back.
 //!
 //! Export ABI (`f`):
 //!   f(cpu:i32, bus:i32, ram:i32, utlb:i32, budget:i32) -> i32
@@ -18,15 +18,17 @@
 //! The byte emitter / `assemble()` technique is adapted from
 //! `danish9661/sbc-emu`, `arm-a64/src/jit_wasm.rs` (BSD-3-Clause).
 //!
-//! Imported helpers are JS WRAPPERS published on `globalThis` by
-//! `src/main.js` and passed into `new WebAssembly.Instance` by
-//! `src/jit-glue.js` (NOT raw wasm exports / `call_indirect` — that path
-//! was tried and corrupted the guest PC):
-//!   pi3_step_one(cpu:i32, bus:i32, expect_pc:i64) -> i32
-//!       0 = continue, 1 = left block (pc set by interpreter), 2 = fault
-//!   pi3_tlb_fill(bus:i32, va:i64) -> i32   1 = uTLB filled, 0 = not RAM
-//!   jit_flags(cpu:i32) -> i32              NZCV snapshot (N|Z<<1|C<<2|V<<3)
-//!   jit_set_flags(cpu:i32, f:i32) -> ()    publish that snapshot back
+//! HOST CALLS ARE WASM-RESIDENT: the generated module imports ONLY
+//! `env.memory` and `env.table` (the core's funcref table, published by
+//! `wasm_bindgen::function_table()` through `cpu/src/wasm.rs`). Each host
+//! helper is reached with `call_indirect` at a table index baked in from
+//! `jit_raw_indices()` — a wasm→wasm call, NOT a JS callback per fallback
+//! instruction. Type indices (must match the raw helpers' signatures):
+//!   1: (i32,i32,i64)->i32   pi3_step_raw(cpu,bus,expect_pc) -> status
+//!      0 = continue, 1 = left block (pc set by interpreter), 2 = fault
+//!   2: (i32,i64)->i32       pi3_fill_raw(bus,va)  1 = uTLB filled, 0 = not RAM
+//!   3: (i32)->i32           jit_flags_raw(cpu)    NZCV (N|Z<<1|C<<2|V<<3)
+//!   4: (i32,i32)->()        jit_set_flags_raw(cpu,f) publish snapshot back
 #![cfg(target_arch = "wasm32")]
 
 use wasm_bindgen::prelude::*;
@@ -48,25 +50,34 @@ extern "C" {
     fn jit_reset();
 }
 
-/// Total guest instructions in one compiled region.
-const MAX_INSNS: u64 = 64;
-/// Guest instructions in a single basic block.
+/// Total guest instructions in one compiled region. Bigger regions amortize
+/// the single wasm-module crossing over more guest instructions (the measured
+/// cost that dominates the JIT path); the runner's chunk budget still bounds
+/// a call, so a region can never run past a 4096-insn sync boundary.
+const MAX_INSNS: u64 = 256;
+/// Guest instructions in a single basic block. Kept at 16: a body's own budget
+/// guard checks `len` per block, and `discover` splits on every direct branch,
+/// so long straight-line runs are already covered by the 256 total cap.
 const BLOCK_MAX: usize = 16;
-/// Basic blocks in a region (also the number of wasm block labels).
-const MAX_BLOCKS: usize = 8;
+/// Basic blocks in a region (also the number of wasm block labels). The
+/// dispatcher is a single `br_table` over these labels (one wasm dispatch,
+/// no per-block compare chain); 24 keeps the emitted module small.
+const MAX_BLOCKS: usize = 24;
 /// Compile a pc only after this many calls.
 const HITS: u32 = 32;
 
-// Import function indices (memory imports do not occupy the function index space).
-// Import ORDER is load-bearing: step, fill, flags, set_flags (see `assemble`).
-const STEP_FN: u32 = 0;
-const FILL_FN: u32 = 1;
-const FLAG_FN: u32 = 2;      // env.jit_flags(cpu:i32) -> i32   (type 3)
-const SETFLAG_FN: u32 = 3;   // env.jit_set_flags(cpu:i32, f:i32) -> () (type 4)
-/// The region function is function index 4 (four imported functions precede it).
-const REGION_FN: u32 = 4;
+// Type indices for the four raw host helpers (see module docs). Table indices
+// are baked in from `crate::wasm::jit_raw_indices()` by `W::new()` — no
+// hardcoded table offsets here, the core's layout may move between builds.
+const STEP_TY: u32 = 1;      // (i32,i32,i64)->i32
+const FILL_TY: u32 = 2;      // (i32,i64)->i32
+const FLAG_TY: u32 = 3;      // (i32)->i32
+const SETFLAG_TY: u32 = 4;   // (i32,i32)->()
+/// Memory/table imports do NOT occupy the function index space, so the region
+/// function is function index 0 (it is the only function in the module).
+const REGION_FN: u32 = 0;
 
-// Locals: 0..4 params; then 7 x i64 (5..11) and 6 x i32 (12..17).
+// Locals: 0..4 params; then 7 x i64 (5..11) and 8 x i32 (12..19).
 // wasm locals are contiguous per type group — indices MUST match that order.
 const L_CPU: u32 = 0;
 const L_BUS: u32 = 1;
@@ -79,7 +90,7 @@ const L_R: u32 = 7; // i64 (store scratch / result / loaded value)
 const L_VA: u32 = 8; // i64
 const L_TAG: u32 = 9; // i64
 const L_DELTA: u32 = 10; // i64
-const L_PC: u32 = 11; // i64 (current guest pc for region dispatch)
+const L_PC: u32 = 11; // i64 (reserved: kept so the i32 indices below stay stable)
 const L_ST: u32 = 12; // i32 (step / fill status)
 const L_CNT: u32 = 13; // i32 (executed instructions)
 const L_ENT: u32 = 14; // i32 (uTLB entry address)
@@ -93,6 +104,11 @@ const L_FLAGS: u32 = 17; // i32
 /// guest regime change (TLBI) bumps it; an inline access must not use a
 /// stale tag/delta entry from before the change.
 const L_UGEN: u32 = 18; // i32
+/// Block index consumed by the `br_table` dispatcher. Set by `route()` from
+/// a (compile-time known) branch target, or by `route_dynamic()` after the
+/// rare interpreter-fallback status-1 case. Declared LAST in the i32 group so
+/// every existing L_* index stays put.
+const L_IDX: u32 = 19; // i32
 
 fn bits(x: u32, hi: u32, lo: u32) -> u32 {
     (x >> lo) & ((1u32 << (hi - lo + 1)) - 1)
@@ -130,8 +146,8 @@ fn sleb(out: &mut Vec<u8>, mut v: i64) {
 }
 
 /// The wasm body emitter. Register file offsets come from `offset_of!`; the
-/// private n/z/c/v flags are read/written through the `jit_flags` /
-/// `jit_set_flags` imports published by `cpu/src/wasm.rs` (M124).
+/// private n/z/c/v flags are read/written through the raw `jit_flags_raw` /
+/// `jit_set_flags_raw` helpers in the core's funcref table.
 struct W {
     c: Vec<u8>,
     off_x: u32,
@@ -139,10 +155,22 @@ struct W {
     off_sp_el0: u32,
     off_cur_el: u32,
     off_pc: u32,
+    /// Table indices of [step, fill, flags, set_flags] in the CORE's funcref
+    /// table, read once from `jit_raw_indices()` at compile time.
+    host: [u32; 4],
+    /// Guest block-entry pc -> wasm block index, built at compile time. Lets
+    /// `route()` turn a statically known branch/fall-through target straight
+    /// into an L_IDX constant (no wasm `i64.eq` chain in the hot dispatcher).
+    block_idx: HashMap<u64, usize>,
+    /// Block entries in dispatcher order. Only the rare runtime pc->index
+    /// scan (`route_dynamic`) walks this list.
+    entries: Vec<u64>,
 }
 
 impl W {
-    fn new() -> Self {
+    fn new(entries: &[u64]) -> Self {
+        let v = crate::wasm::jit_raw_indices();
+        let host = [v[0], v[1], v[2], v[3]];
         W {
             c: Vec::with_capacity(2048),
             off_x: std::mem::offset_of!(crate::Cpu, x) as u32,
@@ -150,7 +178,18 @@ impl W {
             off_sp_el0: std::mem::offset_of!(crate::Cpu, sp_el0) as u32,
             off_cur_el: std::mem::offset_of!(crate::Cpu, cur_el) as u32,
             off_pc: std::mem::offset_of!(crate::Cpu, pc) as u32,
+            host,
+            block_idx: entries.iter().enumerate().map(|(k, &pc)| (pc, k)).collect(),
+            entries: entries.to_vec(),
         }
+    }
+    /// Emit a `call_indirect` to a raw host helper. Arguments must already be
+    /// on the stack; this pushes the (baked) table index and the instruction.
+    fn call_host(&mut self, ty: u32, which: usize) {
+        self.i32c(self.host[which] as i32);
+        self.op(0x11); // call_indirect
+        uleb(&mut self.c, ty as u64);
+        self.op(0x00); // table 0 (the single imported funcref table)
     }
     fn op(&mut self, b: u8) {
         self.c.push(b);
@@ -200,9 +239,15 @@ impl W {
         self.op(0x0c);
         uleb(&mut self.c, depth as u64);
     }
-    fn br_if(&mut self, depth: u32) {
-        self.op(0x0d);
-        uleb(&mut self.c, depth as u64);
+    /// `br_table [targets] default` — one indexed dispatch instead of a
+    /// linear `i64.eq`/`br_if` chain. All labels are void (0x40) blocks.
+    fn br_table(&mut self, targets: &[u32], default: u32) {
+        self.op(0x0e);
+        uleb(&mut self.c, targets.len() as u64);
+        for &d in targets {
+            uleb(&mut self.c, d as u64);
+        }
+        uleb(&mut self.c, default as u64);
     }
     fn load64(&mut self, off: u32) {
         self.lget(L_CPU);
@@ -296,14 +341,43 @@ impl W {
         self.lget(L_CNT);
         self.op(0x0f); // return
     }
-    /// Publish a guest target pc and re-enter the region dispatcher. If the
-    /// target is not in the region, the dispatcher's default arm returns the
-    /// executed count with cpu.pc already set — the interpreter resumes there.
+    /// Publish a guest target pc and jump back into the region dispatcher.
+    /// Branch targets are statically known while emitting, so the block index
+    /// is resolved HERE (host side) into an L_IDX constant — the wasm dispatch
+    /// is a single `br_table`, with no per-block `i64.eq` chain. A target that
+    /// leaves the region takes the rare slow path: set cpu.pc and return the
+    /// current count, letting the runner interpret from there (never a
+    /// wrong-state fall-through into an unrelated block).
     fn route(&mut self, target: u64, loop_depth: u32) {
         self.set_pc(target);
-        self.i64c(target as i64);
-        self.lset(L_PC);
-        self.br(loop_depth);
+        match self.block_idx.get(&target) {
+            Some(&k) => {
+                self.i32c(k as i32);
+                self.lset(L_IDX);
+                self.br(loop_depth);
+            }
+            None => self.ret_count(),
+        }
+    }
+    /// Re-dispatch after `pi3_step_raw` reported "left block" (status 1):
+    /// cpu.pc is now a RUNTIME value, so scan the (<=24) block entries to
+    /// derive L_IDX. Not a block entry -> return the count with cpu.pc already
+    /// correct; the runner resumes in the interpreter. `loop_depth` is the
+    /// branch depth from the caller's position to the region loop (the
+    /// fallback's own `if` adds one more, done inside each comparison here).
+    fn route_dynamic(&mut self, loop_depth: u32) {
+        for k in 0..self.entries.len() {
+            let pc = self.entries[k]; // u64 is Copy: no borrow held across mutations
+            self.load64(self.off_pc);
+            self.i64c(pc as i64);
+            self.op(0x51); // i64.eq
+            self.if_void();
+            self.i32c(k as i32);
+            self.lset(L_IDX);
+            self.br(loop_depth + 1); // +1: inside this `if`
+            self.end();
+        }
+        self.ret_count(); // outside the region: interpreter resumes at cpu.pc
     }
     /// One guest instruction via the interpreter. Status 0 continues in this
     /// block, 1 re-dispatches (the interpreter may have set pc to a region
@@ -313,8 +387,7 @@ impl W {
         self.lget(L_CPU);
         self.lget(L_BUS);
         self.i64c((pc.wrapping_add(4)) as i64);
-        self.op(0x10);
-        uleb(&mut self.c, STEP_FN as u64); // call pi3_step_one
+        self.call_host(STEP_TY, 0); // pi3_step_raw via call_indirect
         self.lset(L_ST);
         self.bump(); // the interpreter executed this instruction
         // st == 2 -> return -1
@@ -325,14 +398,12 @@ impl W {
         self.i32c(-1);
         self.op(0x0f);
         self.end();
-        // st == 1 -> re-dispatch on the interpreter's new pc
+        // st == 1 -> re-dispatch on the interpreter's new pc (runtime value)
         self.lget(L_ST);
         self.i32c(1);
         self.op(0x46);
         self.if_void();
-        self.load64(self.off_pc);
-        self.lset(L_PC);
-        self.br(loop_depth + 1); // +1: inside the `if`
+        self.route_dynamic(loop_depth + 1); // +1: inside the `if`
         self.end();
         // st == 0 -> fall through to the next instruction in this block
     }
@@ -414,16 +485,14 @@ impl W {
     /// interpreted instruction may write NZCV without the emitter knowing.
     fn read_flags(&mut self) {
         self.lget(L_CPU);
-        self.op(0x10); // call
-        uleb(&mut self.c, FLAG_FN as u64);
+        self.call_host(FLAG_TY, 2); // jit_flags_raw via call_indirect
         self.lset(L_FLAGS);
     }
     /// Publish L_FLAGS to the Cpu so fallbacks / region exit see our flags.
     fn flush_flags(&mut self) {
         self.lget(L_CPU);
         self.lget(L_FLAGS);
-        self.op(0x10); // call
-        uleb(&mut self.c, SETFLAG_FN as u64);
+        self.call_host(SETFLAG_TY, 3); // jit_set_flags_raw via call_indirect
     }
     /// Push flag bit `k` as an i32 (0/1): N=0, Z=1, C=2, V=3.
     fn flag_bit(&mut self, k: i32) {
@@ -591,7 +660,7 @@ struct Region {
 }
 
 /// Follow direct branches within the hot pc's 4K page. Branch targets and
-/// conditional fall-throughs become new block entries (up to 8 blocks / 64
+/// conditional fall-throughs become new block entries (up to 24 blocks / 256
 /// instructions total). Device windows / non-RAM / page crossings end a block.
 fn discover(bus: &mut crate::Bus, entry: u64) -> Option<Region> {
     let page = entry & !0xfffu64;
@@ -612,6 +681,7 @@ fn discover(bus: &mut crate::Bus, entry: u64) -> Option<Region> {
         }
         let mut words: Vec<(u32, u64)> = Vec::new();
         let mut cur = pc;
+        let mut ended_at_branch = false;
         while words.len() < BLOCK_MAX && total + words.len() < MAX_INSNS as usize {
             if (cur & !0xfffu64) != page {
                 break;
@@ -628,6 +698,7 @@ fn discover(bus: &mut crate::Bus, entry: u64) -> Option<Region> {
                         }
                     }
                 }
+                ended_at_branch = true;
                 break;
             }
             if stops_region(i) {
@@ -639,6 +710,20 @@ fn discover(bus: &mut crate::Bus, entry: u64) -> Option<Region> {
         }
         total += words.len();
         blocks.push(Block { pc, words, end_pc: cur });
+        // A block ended by a system instruction / size cap still has a plain
+        // fall-through successor. The old discover() only enqueued successors
+        // of direct branches, so every MRS/MSR/barrier (and every BLOCK_MAX
+        // boundary) chopped the region: the generated function dispatched at
+        // end_pc, found no block, and returned after only a handful of guest
+        // instructions. Enqueue the fall-through instead — the system insn is
+        // still emitted as a one-instruction fallback (pi3_step_raw is
+        // authoritative), so semantics are unchanged but the region now spans
+        // the whole straight-line run up to MAX_INSNS/MAX_BLOCKS.
+        if !ended_at_branch && (cur & !0xfffu64) == page && !seen.contains(&cur)
+            && bus.jit_tlb_fill(cur) != 0
+        {
+            queue.push(cur);
+        }
     }
     if blocks.is_empty() {
         None
@@ -953,8 +1038,7 @@ fn emit_insn(w: &mut W, i: u32, pc: u64, loop_depth: u32) -> bool {
             // miss: ask the host to fill, then retry the direct access.
             w.lget(L_BUS);
             w.lget(L_VA);
-            w.op(0x10);
-            uleb(&mut w.c, FILL_FN as u64);
+            w.call_host(FILL_TY, 1); // pi3_fill_raw via call_indirect
             w.lset(L_ST);
             w.refresh_ugen(); // pi3_tlb_fill may have published a new regime
             w.lget(L_ST);
@@ -1015,8 +1099,8 @@ fn emit_insn(w: &mut W, i: u32, pc: u64, loop_depth: u32) -> bool {
             w.bump();
             w.else_();
             // miss: ask the host to fill, then retry the pair.
-            w.lget(L_BUS); w.lget(L_VA); w.op(0x10);
-            uleb(&mut w.c, FILL_FN as u64);
+            w.lget(L_BUS); w.lget(L_VA);
+            w.call_host(FILL_TY, 1); // pi3_fill_raw via call_indirect
             w.lset(L_ST);
             w.refresh_ugen(); // pi3_tlb_fill may have published a new regime
             w.lget(L_ST); w.i32c(0); w.op(0x47); // i32.ne: fill != 0
@@ -1110,7 +1194,10 @@ fn emit_insn(w: &mut W, i: u32, pc: u64, loop_depth: u32) -> bool {
 }
 
 // ------------------------------------------------------------------- wasm module
-/// Wrap the emitted region body in a module importing env.memory + helpers.
+/// Wrap the emitted region body in a module importing ONLY env.memory and
+/// env.table. Memory/table imports do not occupy the function index space,
+/// so the single region function is function index 0. Host calls are emitted
+/// as `call_indirect` through the imported core funcref table (see `W`).
 fn assemble(body: &[u8]) -> Vec<u8> {
     let mut m = b"\0asm\x01\0\0\0".to_vec();
     let section = |m: &mut Vec<u8>, id: u8, p: &[u8]| {
@@ -1119,20 +1206,20 @@ fn assemble(body: &[u8]) -> Vec<u8> {
         m.extend_from_slice(p);
     };
     // Types: 0 = f(i32*5)->i32 (region), 1 = step, 2 = fill,
-    // 3 = jit_flags(i32)->i32, 4 = jit_set_flags(i32,i32)->().
+    // 3 = jit_flags_raw(i32)->i32, 4 = jit_set_flags_raw(i32,i32)->().
     let mut t = vec![5u8, 0x60, 5, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f];
     t.extend_from_slice(&[0x60, 3, 0x7f, 0x7f, 0x7e, 1, 0x7f]);
     t.extend_from_slice(&[0x60, 2, 0x7f, 0x7e, 1, 0x7f]);
     t.extend_from_slice(&[0x60, 1, 0x7f, 1, 0x7f]);
     t.extend_from_slice(&[0x60, 2, 0x7f, 0x7f, 0]);
     section(&mut m, 1, &t);
-    let mut imp = vec![5];
+    // Two imports: memory and the core's funcref table. Import desc:
+    //   0x01 (table kind), 0x70 (funcref/anyfunc), flags 0 (min only), min 0.
+    // The actual imported table is larger; min 0 is always compatible.
+    let mut imp = vec![2];
     for (name, desc) in [
         ("memory", &[0x02u8, 0x00, 0x00][..]),
-        ("pi3_step_one", &[0x00u8, 0x01][..]),
-        ("pi3_tlb_fill", &[0x00u8, 0x02][..]),
-        ("jit_flags", &[0x00u8, 0x03][..]),
-        ("jit_set_flags", &[0x00u8, 0x04][..]),
+        ("table", &[0x01u8, 0x70, 0x00, 0x00][..]),
     ] {
         imp.push(3);
         imp.extend_from_slice(b"env");
@@ -1141,11 +1228,13 @@ fn assemble(body: &[u8]) -> Vec<u8> {
         imp.extend_from_slice(desc);
     }
     section(&mut m, 2, &imp);
-    section(&mut m, 3, &[1, 0]); // one function of type 0 (index 4)
+    section(&mut m, 3, &[1, 0]); // one function of type 0 (index 0)
     section(&mut m, 7, &[1, 1, b'f', 0x00, REGION_FN as u8]); // export "f"
-    // Locals 5..18 as contiguous (count,type) groups matching the L_* indices:
-    // 7 i64 (L_A..L_PC) then 7 i32 (L_ST..L_UGEN).
-    let mut f = vec![2, 7, 0x7e, 7, 0x7f];
+    // Locals 5..19 as contiguous (count,type) groups matching the L_* indices:
+    // 7 i64 (L_A..L_PC) then 8 i32 (L_ST..L_IDX). L_IDX is appended last so no
+    // existing index moves; getting these group counts wrong breaks validation
+    // (and silently shifts every local read/write).
+    let mut f = vec![2, 7, 0x7e, 8, 0x7f];
     f.extend_from_slice(body);
     f.push(0x0b);
     let mut code = vec![1];
@@ -1155,22 +1244,29 @@ fn assemble(body: &[u8]) -> Vec<u8> {
     m
 }
 
-/// Emit the nested-block dispatcher. Block B0 is outermost, B(n-1) innermost;
-/// the dispatch comparisons live at the innermost point, so reaching body k
-/// means exiting blocks B(n-1)..Bk, i.e. `br (n-1-k)`. From body k the dispatch
-/// loop is `br k` (k enclosing B blocks, then the loop label).
+/// Emit the nested-block dispatcher (sbc-emu style): an outer `$exit` block,
+/// one `loop`, then one `block` per guest block (B0 outermost, B(n-1)
+/// innermost). The `br_table` sits at the innermost point, so its target for
+/// block k is `br (n-1-k)` (exit B(n-1)..Bk); its default is `br (n+1)`, which
+/// exits `$exit` and returns the count. From body k the loop is `br k` (k
+/// enclosing B blocks, then the loop label). Note `br n` would REENTER the
+/// loop (loops branch to their head), which is why `$exit` is required.
 fn compile(region: &Region) -> Option<i32> {
     let n = region.blocks.len();
     if n == 0 || n > MAX_BLOCKS {
         return None;
     }
-    let mut w = W::new();
-    // L_CNT = 0; L_PC = cpu.pc.
+    let entries: Vec<u64> = region.blocks.iter().map(|b| b.pc).collect();
+    let mut w = W::new(&entries);
+    // L_CNT = 0. try_run() is keyed by the region entry and discover() seeds
+    // its queue with that same pc, so block 0 IS the entry: no compare chain
+    // (or cpu.pc read) is needed to pick the first block on a call.
     w.i32c(0);
     w.lset(L_CNT);
-    w.load64(w.off_pc);
-    w.lset(L_PC);
+    w.i32c(0);
+    w.lset(L_IDX);
     w.refresh_ugen();
+    w.block_op(); // $exit: default arm of the br_table lands after this block
     w.loop_op();
     // Global budget guard (also stops a region-internal loop from running on).
     w.lget(L_CNT);
@@ -1182,19 +1278,18 @@ fn compile(region: &Region) -> Option<i32> {
     for _ in 0..n {
         w.block_op();
     }
-    // Dispatch: compare L_PC to every block entry.
-    for (k, b) in region.blocks.iter().enumerate() {
-        w.lget(L_PC);
-        w.i64c(b.pc as i64);
-        w.op(0x51); // i64.eq
-        w.br_if((n - 1 - k) as u32);
-    }
-    w.ret_count(); // unknown pc: return count, interpreter resumes at cpu.pc
+    // O(1) dispatch: local.get L_IDX; br_table [n-1, ..., 0] default=n+1.
+    // All L_IDX writes come from statically resolved targets or a rare
+    // runtime scan, so the default is unreachable in normal execution but
+    // still returns safely (cpu.pc is authoritative on every path).
+    w.lget(L_IDX);
+    let targets: Vec<u32> = (0..n).map(|k| (n - 1 - k) as u32).collect();
+    w.br_table(&targets, (n + 1) as u32);
     // Bodies, innermost first. Each body is bounded by its own budget guard
     // using the block's instruction count, so n <= budget is guaranteed even
     // though budget is checked only once per block.
     for k in (0..n).rev() {
-        w.end(); // close B_k; body k follows, inside B_{k-1}..B0 and the loop
+        w.end(); // close B_k; body k follows, inside B_{k-1}..B0 / loop / $exit
         let b = &region.blocks[k];
         w.lget(L_CNT);
         w.i32c(b.words.len() as i32);
@@ -1212,16 +1307,15 @@ fn compile(region: &Region) -> Option<i32> {
             }
         }
         if !terminated {
-            // Fall-through ends the block: re-dispatch at end_pc (outside the
-            // region => dispatcher returns with cpu.pc already set).
-            w.set_pc(b.end_pc);
-            w.i64c(b.end_pc as i64);
-            w.lset(L_PC);
-            w.br(k as u32);
+            // Fall-through: end_pc is compile-time known. Route to its block
+            // index (or exit with cpu.pc set) exactly like a taken branch.
+            w.route(b.end_pc, k as u32);
         }
     }
     w.end(); // loop
-    w.ret_count(); // unreachable, but supplies the function's i32 result
+    w.ret_count(); // loop fall-through (unreachable, keeps the wasm types valid)
+    w.end(); // $exit: br_table default lands here
+    w.ret_count(); // unknown/stale index: return count, interpreter resumes
     let module = assemble(&w.c);
     let idx = jit_compile(module.as_ptr(), module.len());
     if idx < 0 {

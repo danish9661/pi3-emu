@@ -101,8 +101,13 @@ impl Runner {
         if let Some(j) = self.wasm_jit.as_mut() { j.reset(); }
         self.wasm_chain = 0;
     }
+    /// [compiled, calls, bails, insns_low, chained_region_calls]. The first
+    /// four are the `PiEmu::jit_stats()` ABI (wasm.rs truncates to 4, so the
+    /// 5th is for direct Rust/native callers and diagnostics only).
     pub fn wasm_jit_stats(&self) -> Vec<u32> {
-        self.wasm_jit.as_ref().map(|j| j.stats()).unwrap_or_default()
+        let mut s = self.wasm_jit.as_ref().map(|j| j.stats()).unwrap_or_default();
+        s.push(self.wasm_chain);
+        s
     }
     /// Chained-region calls since the last reset (diagnostic; kept out of
     /// `wasm_jit_stats()` because `PiEmu::jit_stats()` already truncates to
@@ -121,7 +126,7 @@ impl Runner {
     /// Returns `(instructions executed, last_call_bailed)`. A bail (None,
     /// Some(0), Some(n>budget), a hard fault, or `jit_fast_ok() == false`)
     /// stops the chain; `cpu.pc` is then the instruction the interpreter
-    /// must run. `total` never exceeds `budget` and at most 32 calls are
+    /// must run. `total` never exceeds `budget` and at most 128 calls are
     /// made per chunk. The FIRST call deliberately bypasses `has_block`:
     /// it is the hit-counting/compilation entry point and must keep the
     /// exact semantics of the old single-shot code.
@@ -133,10 +138,18 @@ impl Runner {
         pc: u64,
         budget: u64,
     ) -> (u64, bool) {
-        // JitWasm::try_run refuses a budget below MAX_INSNS (64); stop
+        // JitWasm::try_run refuses a budget below MAX_INSNS (256); stop
         // before it so a near-empty chunk cannot produce a pointless call.
-        const MIN_BUDGET: u64 = 64;
-        const MAX_CHAIN: u32 = 32;
+        // Keeping this in lockstep with the emitter's cap matters: a lower
+        // value makes the chain attempt calls that are guaranteed to bail.
+        const MIN_BUDGET: u64 = 256;
+        // Host chain cap: how many compiled regions may be entered back-to-
+        // back before falling through to the interpreter step loop. 32 was
+        // conservative from the first correctness-only slice; the call_indirect
+        // path is now measured, so allow ~100 chained regions as in the
+        // reference engine. Chunk boundaries (4096) and the sync/IRQ order are
+        // untouched — `budget` is the chunk remainder and cannot cross them.
+        const MAX_CHAIN: u32 = 128;
         let mut cur = pc;
         let mut total = 0u64;
         let mut calls = 0u32;

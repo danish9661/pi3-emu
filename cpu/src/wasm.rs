@@ -22,6 +22,17 @@ pub fn wasm_memory() -> JsValue {
     wasm_bindgen::memory()
 }
 
+/// Handle to this instance's indirect function table (the **funcref** table
+/// `call_indirect` uses). wasm-bindgen resolves this intrinsic to the same
+/// `WebAssembly.Table` the compiled module uses for Rust fn pointers, so a
+/// generated JIT block that imports it and uses `call_indirect` reaches our
+/// raw host helpers with a wasm→wasm call — no JS callback per fallback
+/// instruction. See `jit_raw_indices()` for the baked table indices.
+#[wasm_bindgen]
+pub fn pi3_fun_table() -> JsValue {
+    wasm_bindgen::function_table()
+}
+
 /// Fallback for one guest instruction that the generated block cannot
 /// execute. `expect_pc` is the PC AFTER the step (our step pre-increments).
 /// 0 = continue in block, 1 = leave block, 2 = hard fault (runner re-runs
@@ -91,11 +102,41 @@ pub extern "C" fn pi3_fill_raw(bus_ptr: i32, va: i64) -> i32 {
     }
 }
 
+/// NZCV bits (N=1,Z=2,C=4,V=8), raw twin of `jit_flags`.
+#[no_mangle]
+pub extern "C" fn jit_flags_raw(cpu_ptr: i32) -> i32 {
+    unsafe {
+        if cpu_ptr == 0 { return 0; }
+        let c = &*(cpu_ptr as *const Cpu);
+        (c.n as i32) | ((c.z as i32) << 1) | ((c.c as i32) << 2) | ((c.v as i32) << 3)
+    }
+}
+
+/// Publish NZCV bits, raw twin of `jit_set_flags`.
+#[no_mangle]
+pub extern "C" fn jit_set_flags_raw(cpu_ptr: i32, f: i32) {
+    unsafe {
+        if cpu_ptr == 0 { return; }
+        let c = &mut *(cpu_ptr as *mut Cpu);
+        c.n = f & 1 != 0;
+        c.z = f & 2 != 0;
+        c.c = f & 4 != 0;
+        c.v = f & 8 != 0;
+    }
+}
+
 /// Table indices of the raw helpers (function pointers are table indices
-/// on wasm32), for the JIT emitter to bake into call_indirect.
+/// on wasm32), for the JIT emitter to bake into call_indirect. Order is
+/// load-bearing and matches the type indices used by `jit_wasm::assemble`:
+/// [step, fill, flags, set_flags].
 #[wasm_bindgen]
 pub fn jit_raw_indices() -> Vec<u32> {
-    vec![pi3_step_raw as usize as u32, pi3_fill_raw as usize as u32]
+    vec![
+        pi3_step_raw as *const () as usize as u32,
+        pi3_fill_raw as *const () as usize as u32,
+        jit_flags_raw as *const () as usize as u32,
+        jit_set_flags_raw as *const () as usize as u32,
+    ]
 }
 
 /// Inline uTLB refill for generated loads/stores (authoritative walker).
@@ -113,6 +154,10 @@ pub struct PiEmu {
     cpu: Cpu,
     bus: Bus,
     runner: Runner,
+    /// Build fingerprint of the loaded kernel/DTB/initrd (0 for bare-metal
+    /// guests). Stored at load time so save/restore can reject a snapshot
+    /// taken from a different binary instead of resuming a mismatched VM.
+    snap_fp: u64,
 }
 
 #[wasm_bindgen]
@@ -123,6 +168,7 @@ impl PiEmu {
             cpu: Cpu::new(0),
             bus: Bus::new(),
             runner: Runner::new(),
+            snap_fp: 0,
         }
     }
 
@@ -137,6 +183,7 @@ impl PiEmu {
         self.cpu = Cpu::new(entry);
         self.runner = Runner::new();
         self.runner.slice = 4096;
+        self.snap_fp = 0; // ELF guests have no Linux image to bind to
         Ok(entry as u32)
     }
 
@@ -155,9 +202,16 @@ impl PiEmu {
     ) -> Result<u32, JsValue> {
         // Preserve host tunables across loads (the UI sets these once).
         let vt = self.bus.vt_ips;
+        let quiet = self.bus.linux_quiet;
         let entry = load_linux(&mut self.bus, kernel, dtb, initrd)
             .map_err(|e| JsValue::from_str(&e))?;
         self.bus.vt_ips = vt;
+        // Bind snapshots to this exact image/host rate. The UI calls
+        // set_vt_ips(LINUX_IPS) BEFORE load_linux, so this is the real
+        // virtual clock rate the guest will see.
+        self.snap_fp = crate::snapshot::build_fingerprint(
+            kernel, dtb, initrd, crate::LINUX_RAM_SIZE, vt, quiet,
+        );
         self.cpu = Cpu::new(entry);
         self.cpu
             .linux_reset(entry, crate::LINUX_DTB_PA, 0x1FFF_FFF0);
@@ -206,18 +260,27 @@ impl PiEmu {
     }
 
     /// Whole-VM snapshot (CPU + Bus + sparse RAM + Runner). Restoring
-    /// skips the billions of cold-boot guest instructions.
+    /// skips the billions of cold-boot guest instructions. The header
+    /// carries the fingerprint of the kernel/DTB/initrd this session was
+    /// loaded with, so an old/different image cannot be silently resumed.
     pub fn save_snapshot(&self) -> Vec<u8> {
-        crate::snapshot::save(&self.cpu, &self.bus, &self.runner)
+        crate::snapshot::save(&self.cpu, &self.bus, &self.runner, self.snap_fp)
     }
 
     pub fn restore_snapshot(&mut self, bytes: &[u8]) -> Result<(), JsValue> {
-        crate::snapshot::restore(bytes, &mut self.cpu, &mut self.bus, &mut self.runner)
-            .map_err(|e| JsValue::from_str(e))
+        crate::snapshot::restore(
+            bytes, &mut self.cpu, &mut self.bus, &mut self.runner, self.snap_fp,
+        ).map_err(|e| JsValue::from_str(e))
     }
 
     pub fn snapshot_info(&self, bytes: &[u8]) -> Option<Vec<u32>> {
         crate::snapshot::info(bytes).map(|(n, us, ram)| vec![n as u32, us as u32, ram])
+    }
+
+    /// Fingerprint of the loaded Linux image (0 for bare-metal guests).
+    /// Snapshots can only be restored into a session with the same value.
+    pub fn snapshot_fingerprint(&self) -> u64 {
+        self.snap_fp
     }
 
     /// wasm JIT (experimental, off by default). `?wasmjit=0` keeps the

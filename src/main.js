@@ -151,12 +151,16 @@ async function loadCore() {
   PiEmu = mod.PiEmu;
   PiSmp = mod.PiSmp;
   // wasm-JIT host functions + linear memory for src/jit-glue.js.
+  // Generated blocks call the core's raw helpers via `call_indirect` through
+  // the published funcref table (__pi3FunTable). The wasm-bindgen wrappers
+  // below are kept as a harmless fallback for older cores.
   try {
     globalThis.pi3_step_one = mod.pi3_step_one;
     globalThis.pi3_tlb_fill = mod.pi3_tlb_fill;
     globalThis.jit_flags = mod.jit_flags;
     globalThis.jit_set_flags = mod.jit_set_flags;
     globalThis.__pi3FunTable = mod.pi3_fun_table ? mod.pi3_fun_table() : null;
+    globalThis.__pi3RawIdx = mod.jit_raw_indices ? mod.jit_raw_indices() : null;
     globalThis.__pi3WasmMemory = mod.wasm_memory();
   } catch (_) { /* JIT stays unavailable; interpreter path unchanged */ }
 }
@@ -175,9 +179,44 @@ let gpioLoopActive = false;
 let gpioFrame = 0;
 let fbFrame = 0;
 let irqFrame = 0;
+// Opt-in pi-linux worker session (?worker=1). `pi` becomes a read-only shim
+// backed by workerState so takeConsole()/updateStats()/draw() are reused
+// verbatim; the actual PiEmu lives in public/pi-worker.js.
+let piWorker = null;
+let workerFrame = 0;
+let workerLoopActive = false;
+let workerBusy = false;
+let workerReady = false;
+let workerInitResolve = null;
+let workerInitReject = null;
+let workerState = {
+  console: new Uint8Array(0), insns: 0, pc: 0, sp: 0, fault: null,
+  steps: 0, emuMs: 0,
+};
 let stats = { steps: 0, insns: 0, emuMs: 0, chars: 0, wallStart: 0 };
 let pwmFedTotal = 0; // drained PWM samples this boot (status + audio ring)
+// pi-linux post-boot JIT: a one-shot latch. The kernel MUST boot with the
+// interpreter (the JIT perturbs the boot trajectory), so we switch it on
+// only after the busybox `~ #` prompt is first seen in drained console
+// bytes — or immediately after a successful snapshot restore (that VM is
+// already at the prompt). Never armed during cold boot or for other guests.
+let postBootJit = false;
+let consoleTail = ''; // rolling window so `~ #` split across slices still matches
 const textDec = new TextDecoder();
+
+function enablePostBootJit(reason) {
+  // Explicit opt-in only: measured NET LOSS on the interactive shell loop,
+  // so never turn it on by default after a prompt/restore.
+  if (postBootJit || !WASM_JIT || WASM_JIT_OFF || mode !== PI_LINUX_MODE || !pi) return false;
+  try { pi.jit_enable(true); } catch (_) { return false; }
+  postBootJit = true;
+  try {
+    window.__pi3PostBootJit = true;
+    window.__pi3PostBootJitReason = reason;
+  } catch (_) {}
+  updateStats();
+  return true;
+}
 
 // M71 scrollable terminal: track whether the user is at the bottom.
 // draw() only autoscrolls when termStick is true — scrolling up to read
@@ -202,9 +241,25 @@ const VIRTUAL_IPS = 262144;
 // Experimental wasm-emitting JIT (off by default). ?wasmjit=1 opts in;
 // every unsupported instruction falls back to the interpreter inside the
 // generated block, so the default path stays byte-identical.
+// ?wasmjit=0 is a HARD off switch (no JIT at boot OR post-boot). For
+// pi-linux the JIT is deliberately NOT enabled during cold boot: it changes
+// the M117 boot trajectory and `~ #` is never reached. It is switched on
+// only once the shell prompt has appeared (or a snapshot was restored).
 const WASM_JIT = (() => {
   try { return new URLSearchParams(location.search).get('wasmjit') === '1'; } catch (_) { return false; }
 })();
+const WASM_JIT_OFF = (() => {
+  try { return new URLSearchParams(location.search).get('wasmjit') === '0'; } catch (_) { return false; }
+})();
+// Opt-in worker mode (?worker=1): drive pi-linux's PiEmu inside a module
+// Web Worker so the UI thread stays responsive during the long kernel boot.
+// It is NOT faster (same single-threaded interpreter + a postMessage hop);
+// the benefit is scroll/input responsiveness only. ?worker=0 / absent keeps
+// the current main-thread path byte-identical.
+const WORKER_MODE = (() => {
+  try { return new URLSearchParams(location.search).get('worker') === '1'; } catch (_) { return false; }
+})();
+try { window.__pi3WorkerMode = WORKER_MODE; } catch (_) {}
 // M117 Linux-path clock rate. The bare-metal guests above keep the
 // tiny 262144 ips (their goldens depend on it: a 4096-slice is
 // exactly 15625 us). Linux needs the REAL Pi 3 rate: measured
@@ -236,7 +291,21 @@ function takeConsole() {
   const bytes = pi.take_console();
   if (!bytes || bytes.length === 0) return '';
   stats.chars += bytes.length;
-  return textDec.decode(bytes);
+  const text = textDec.decode(bytes);
+  // The console drain is the single choke point for pi-linux output (both
+  // runSlice and the batched runSliceN land here). Detect the FIRST shell
+  // prompt and arm the wasm JIT from that point on — boot stays on the
+  // interpreter so its trajectory is unchanged.
+  // Worker mode has no main-thread PiEmu to arm (the shim has no
+  // jit_enable); the worker keeps the interpreter for the whole session.
+  if (!WORKER_MODE && mode === PI_LINUX_MODE && !postBootJit && !WASM_JIT_OFF) {
+    consoleTail = (consoleTail + text).slice(-128);
+    if (/~ *#/.test(consoleTail)) {
+      consoleTail = '';
+      enablePostBootJit('prompt');
+    }
+  }
+  return text;
 }
 
 function faultHalted() {
@@ -411,9 +480,11 @@ async function bootProg(name, { slice = SLICE_INSNS } = {}) {
   if (!resp.ok) throw new Error('cannot fetch ./programs/' + name);
   const bytes = new Uint8Array(await resp.arrayBuffer());
   pi = new PiEmu();
+  try { window.__pi3Emu = pi; } catch (_) {}
   pi.load_elf(bytes);
-  // load_elf() replaces Runner — enable AFTER loading.
-  if (WASM_JIT) { try { pi.jit_enable(true); } catch (_) {} }
+  // load_elf() replaces Runner — enable AFTER loading (bare-metal guests
+  // only; pi-linux never takes this path).
+  if (WASM_JIT && !WASM_JIT_OFF) { try { pi.jit_enable(true); } catch (_) {} }
   pi.set_slice(slice);
   if (VIRTUAL_TIME) pi.set_vt_ips(VIRTUAL_IPS);
   lastWall = performance.now();
@@ -440,12 +511,15 @@ async function bootPiLinux() {
   const kernel = bytes.slice(DTB_END, KERN_END);
   const initrd = bytes.slice(KERN_END);
   pi = new PiEmu();
+  // E2E/test handle (the core is module-scoped). Allows post-boot MIPS A/B
+  // measurement without changing the page's own one-shot enable logic.
+  try { window.__pi3Emu = pi; } catch (_) {}
   pi.set_slice(SLICE_INSNS);
   pi.set_vt_ips(LINUX_IPS);
   pi.set_quiet(true); // loglevel=1 in the browser: no multi-MB printk DOM churn
   const entry = pi.load_linux(kernel, dtb, initrd);
-  // load_linux() replaces Runner — enable AFTER loading.
-  if (WASM_JIT) { try { pi.jit_enable(true); } catch (_) {} }
+  // NO JIT during cold boot — even with ?wasmjit=1. takeConsole() arms it
+  // once `~ #` actually appears (see enablePostBootJit).
   lastWall = performance.now();
   lastFault = null;
   lastFaultText = null;
@@ -475,6 +549,216 @@ async function bootPiLinux() {
   } catch (_) {}
   updateStats();
   return out ? draw(out) : undefined;
+}
+
+// ---- opt-in pi-linux worker session (?worker=1) -------------------------
+// The default path above is untouched. Here a module Worker owns the PiEmu;
+// main thread only posts commands and paints the bytes/stats it posts back.
+// `pi` is a shim so takeConsole()/updateStats()/faultHalted()/handleKey() all
+// keep their existing shape — no second terminal/stats implementation.
+function resetWorkerState() {
+  workerState = {
+    console: new Uint8Array(0), insns: 0, pc: 0, sp: 0, fault: null,
+    steps: 0, emuMs: 0,
+  };
+  workerReady = false;
+  workerBusy = false;
+  workerLoopActive = false;
+}
+
+function makeWorkerPi() {
+  return {
+    take_console() {
+      const b = workerState.console;
+      workerState.console = new Uint8Array(0);
+      return b;
+    },
+    insns() { return workerState.insns; },
+    pc() { return workerState.pc >>> 0; },
+    sp() { return workerState.sp >>> 0; },
+    fault() { return workerState.fault; },
+    // Worker mode never arms the (experimental) wasm JIT.
+    jit_stats() { return [0, 0, 0, 0]; },
+    push_key(code) {
+      if (!piWorker) return;
+      try { piWorker.postMessage({ type: 'linux-key', code: code & 0xff }); } catch (_) {}
+    },
+    set_button() {},
+  };
+}
+
+function stopWorkerLoop(message) {
+  workerLoopActive = false;
+  workerBusy = false;
+  cancelAnimationFrame(workerFrame);
+  workerFrame = 0;
+  if (message) setStatus(message);
+}
+
+function cleanupWorkerSession() {
+  stopWorkerLoop();
+  if (piWorker) {
+    try { piWorker.postMessage({ type: 'linux-dispose' }); } catch (_) {}
+    try { piWorker.terminate(); } catch (_) {}
+    piWorker = null;
+  }
+  if (workerInitReject) {
+    try { workerInitReject(new Error('worker session restarted')); } catch (_) {}
+    workerInitResolve = null;
+    workerInitReject = null;
+  }
+}
+
+function publishWorkerBridge() {
+  try {
+    window.__piLinux = {
+      n: workerState.insns, pc: workerState.pc, fault: workerState.fault,
+    };
+  } catch (_) {}
+}
+
+function handleWorkerMessage(e) {
+  const d = e.data || {};
+  if (d.type === 'linux-ready') {
+    workerReady = true;
+    workerState.insns = Number(d.insns) || 0;
+    workerState.pc = (d.pc >>> 0);
+    workerState.sp = (d.sp >>> 0);
+    workerState.fault = d.fault || null;
+    workerState.steps = Number(d.steps) || 0;
+    stats.insns = workerState.insns;
+    stats.steps = workerState.steps;
+    workerState.console = d.console && d.console.length ? d.console : new Uint8Array(0);
+    // Same progress line as bootPiLinux(), with the mode clearly labelled.
+    let out = takeConsole();
+    const n = workerState.insns;
+    const pc = workerState.pc;
+    const fs = (workerState.fault === null || workerState.fault === undefined)
+      ? 'null' : String(workerState.fault);
+    out += `\n[pi-linux] kernel8.img @0x${(d.entry >>> 0).toString(16)} — ` +
+      `n=${n} pc=0x${pc.toString(16)} fault=${fs} — executing on own core (worker mode)\n`;
+    publishWorkerBridge();
+    updateStats();
+    draw(out);
+    if (workerInitResolve) {
+      const resolve = workerInitResolve;
+      workerInitResolve = null;
+      workerInitReject = null;
+      resolve();
+    }
+    return;
+  }
+  if (d.type === 'linux-tick') {
+    const bytes = d.console && d.console.length ? d.console : null;
+    if (bytes) {
+      const prev = workerState.console;
+      if (prev.length) {
+        const merged = new Uint8Array(prev.length + bytes.length);
+        merged.set(prev);
+        merged.set(bytes, prev.length);
+        workerState.console = merged;
+      } else {
+        workerState.console = bytes;
+      }
+    }
+    workerState.insns = Number(d.insns) || workerState.insns;
+    workerState.pc = (d.pc >>> 0);
+    workerState.sp = (d.sp >>> 0);
+    workerState.fault = d.fault || null;
+    const steps = Math.max(1, Number(d.steps) || 1);
+    const emuMs = Math.max(0, Number(d.emuMs) || 0);
+    workerState.steps += steps;
+    workerState.emuMs += emuMs;
+    // Mirror runSliceN()'s accounting exactly.
+    stats.insns = workerState.insns;
+    stats.steps += steps;
+    stats.emuMs += emuMs;
+    draw(takeConsole());
+    if ((piLinuxFrameNo++ & 7) === 0) updateStats();
+    publishWorkerBridge();
+    const halted = faultHalted();
+    if (halted) { stopWorkerLoop(halted); return; }
+    workerBusy = false;
+    if (workerLoopActive && mode === PI_LINUX_MODE) {
+      workerFrame = requestAnimationFrame(workerRequest);
+    }
+    return;
+  }
+  if (d.type === 'linux-error') {
+    const msg = d.message || 'worker error';
+    lastFault = new Error(msg);
+    try { lastFaultText = String(msg).slice(0, 160); } catch (_) {}
+    faultStreak++;
+    try { window.__lastFault = lastFaultText; } catch (_) {}
+    stopWorkerLoop('ERROR (worker): ' + lastFaultText);
+    if (workerInitReject) {
+      const reject = workerInitReject;
+      workerInitResolve = null;
+      workerInitReject = null;
+      reject(new Error(msg));
+    }
+    return;
+  }
+}
+
+function workerRequest() {
+  if (!workerLoopActive || mode !== PI_LINUX_MODE || !piWorker || !workerReady) return;
+  if (workerBusy) { workerFrame = requestAnimationFrame(workerRequest); return; }
+  workerBusy = true;
+  try {
+    piWorker.postMessage({
+      type: 'linux-run',
+      count: SLICE_INSNS,
+      slices: PI_LINUX_SLICES_PER_FRAME,
+    });
+  } catch (e) {
+    workerBusy = false;
+    stopWorkerLoop('ERROR (worker): ' + (e && e.message || e));
+  }
+}
+
+function irqRunWorker() {
+  if (!piWorker) return;
+  workerLoopActive = true;
+  workerFrame = requestAnimationFrame(workerRequest);
+}
+
+function bootPiLinuxWorker() {
+  pi = makeWorkerPi();
+  resetWorkerState();
+  return new Promise(async (resolve, reject) => {
+    try {
+      const resp = await fetch('./linux/qemu-system-aarch64.data');
+      if (!resp.ok) throw new Error('cannot fetch ./linux/qemu-system-aarch64.data');
+      const data = await resp.arrayBuffer();
+      piWorker = new Worker(new URL('./pi-worker.js', location.href).href, { type: 'module' });
+      piWorker.onerror = (ev) => {
+        const msg = String((ev && ev.message) || ev || 'worker failed to start');
+        setStatus('ERROR (worker): ' + msg);
+        if (workerInitReject) {
+          const rej = workerInitReject;
+          workerInitResolve = null;
+          workerInitReject = null;
+          rej(new Error(msg));
+        }
+      };
+      piWorker.onmessage = handleWorkerMessage;
+      workerInitResolve = resolve;
+      workerInitReject = reject;
+      // Transfer the 26 MB .data buffer: the worker slices it with the same
+      // table as public/linux/load.js (dtb 0:32753, kernel ..:22505969,
+      // initrd = rest). Host tunables mirror bootPiLinux().
+      piWorker.postMessage({
+        type: 'linux-init',
+        data,
+        slice: SLICE_INSNS,
+        vtIps: LINUX_IPS,
+        quiet: true,
+      }, [data]);
+    } catch (e) {
+      reject(e);
+    }
+  });
 }
 
 // ---- stats ----
@@ -507,10 +791,17 @@ function updateStats() {
       // as "stuck"). chars comes from takeConsole accounting.
       row += `<span><span class="k">boot</span> ${(stats.insns / 1e6).toFixed(1)}M insns / ${stats.chars} chars</span>`;
     }
-    if (WASM_JIT) {
+    if (WASM_JIT || WASM_JIT_OFF || postBootJit) {
       try {
-        const js = pi.jit_stats();
-        row += `<span><span class="k">jit</span> ${js[0]} blk / ${js[1]} call / ${js[2]} bail / ${js[3]} insn</span>`;
+        // Stator hint: make the post-boot switch visible (and the hard
+        // opt-out explicit) without touching the boot trajectory.
+        const label = postBootJit ? 'post-boot on' : (WASM_JIT_OFF ? 'off (?wasmjit=0)' : 'opt-in');
+        let detail = '';
+        if (postBootJit || WASM_JIT) {
+          const js = pi.jit_stats();
+          detail = ` / ${js[0]} blk / ${js[1]} call / ${js[2]} bail / ${js[3]} insn`;
+        }
+        row += `<span><span class="k">jit</span> ${label}${detail}</span>`;
       } catch (_) {}
     }
   }
@@ -930,12 +1221,14 @@ async function run() {
   // Linux boot is handled by the qemu-wasm engine in an embedded iframe,
   // not by the pi-cpu core — bail out before initializing anything.
   if (progSel.value === LINUX_MODE) {
+    cleanupWorkerSession();
     runLinux();
     return;
   }
   cancelAnimationFrame(gpioFrame);
   cancelAnimationFrame(fbFrame);
   cancelAnimationFrame(irqFrame);
+  cleanupWorkerSession();
   gpioLoopActive = false;
   runBtn.disabled = true;
   term.hidden = false;
@@ -950,6 +1243,9 @@ async function run() {
   snapbar.hidden = true;
   stats = { steps: 0, insns: 0, emuMs: 0, chars: 0, wallStart: performance.now() };
   pwmFedTotal = 0;
+  postBootJit = false;
+  consoleTail = '';
+  try { window.__pi3PostBootJit = false; } catch (_) {}
   statsEl.textContent = '';
   try {
     await loadCore();
@@ -1125,11 +1421,19 @@ async function run() {
       // insns + MIPS + console bytes every frame (updated by irqRun's
       // updateStats below via updatePiLinuxStatus).
       mode = PI_LINUX_MODE;
-      await bootPiLinux();
-      snapbar.hidden = false;
-      irqRun(); // keep the kernel executing across frames
-      setStatus(
-        `booted — pi-linux on own core — real kernel8.img executing (progress below) — Save/Restore VM skips the cold boot`
+      if (WORKER_MODE) {
+        setStatus('booting pi-linux in worker mode — loading kernel8.img…');
+        await bootPiLinuxWorker();
+      } else {
+        await bootPiLinux();
+      }
+      // Whole-VM snapshots live on the main-thread PiEmu; the worker owns
+      // its own instance, so hide that panel in worker mode.
+      snapbar.hidden = WORKER_MODE;
+      if (WORKER_MODE) irqRunWorker(); else irqRun(); // keep the kernel executing across frames
+      setStatus(WORKER_MODE
+        ? `booted — pi-linux on own core — real kernel8.img executing (worker mode, progress below) — UI stays responsive`
+        : `booted — pi-linux on own core — real kernel8.img executing (progress below) — Save/Restore VM skips the cold boot`
       );
     } else {
       mode = 'single';
@@ -1255,7 +1559,11 @@ try {
       pi.restore_snapshot(blob);
       stats.insns = Number(pi.insns());
       stats.wallStart = performance.now();
-      setStatus('RESTORED VM — cold boot skipped (not a cold boot)');
+      // A restored VM is already at `~ #`, so it can use the JIT straight
+      // away (no cold-boot trajectory to protect).
+      const jitOn = enablePostBootJit('restore');
+      setStatus('RESTORED VM — cold boot skipped (not a cold boot)' +
+        (jitOn ? ' — post-boot JIT active' : ''));
     } catch (e) { setStatus('Restore VM failed: ' + (e && e.message || e)); }
   });
   document.getElementById('resetSnap').addEventListener('click', async () => {

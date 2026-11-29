@@ -13,14 +13,23 @@
 //! ---------------------------------------------------------------
 //! ```text
 //!  0..8    MAGIC = "PI3SNAP1"
-//!  8..12   VERSION u32 (currently 1)
+//!  8..12   VERSION u32 (currently 2)
 //! 12..20   guest_insns u64      (Runner::n  -- also used by info())
 //! 20..28   vt_us       u64      (Bus::vt_us -- also used by info())
 //! 28..32   ram_len     u32      (Bus::mem.len(), always explicit u32)
 //! 32..40   total_len   u64      (whole blob length; early truncation check)
-//! 40..     sections: [ tag u32 | len u32 | payload          ]
+//! 40..48   fingerprint u64      (FNV-1a of kernel ‖ DTB ‖ initrd ‖ RAM size
+//!                                ‖ virtual-time IPS ‖ quiet flag ‖ format
+//!                                version; see build_fingerprint). Restoring
+//!                                a blob from a DIFFERENT kernel/build is
+//!                                rejected with a clear error instead of
+//!                                resuming a half-compatible guest.
+//! 48..     sections: [ tag u32 | len u32 | payload          ]
 //!                    tag 1 = CPU, 2 = BUS, 3 = RAM, 4 = RUNNER
 //! ```
+//! v1 blobs (no fingerprint field) are rejected by the version check — a
+//! snapshot taken against an older core/kernel legitimately cannot be
+//! restored into this build.
 //! RAM is SPARSE: only non-zero 4 KiB pages are stored, as
 //! `[ page_count u32 | (page_index u32 | 4096 bytes) * count ]`. A 512 MB
 //! Linux RAM image therefore produces ~30-60 MB, and neither save nor
@@ -46,9 +55,51 @@ use crate::runner::Runner;
 use crate::{Bus, Cpu, Fault};
 
 pub const MAGIC: &[u8; 8] = b"PI3SNAP1";
-const VERSION: u32 = 1;
-const HEADER_LEN: usize = 40;
+/// Bumped from 1 when the fingerprint field was added (v1 snapshots have no
+/// way to prove they match the current kernel/build, so they reject cleanly).
+pub const VERSION: u32 = 2;
+const HEADER_LEN: usize = 48;
 const PAGE: usize = 4096;
+
+/// FNV-1a over the pieces that determine whether a saved VM still matches
+/// the binary the host is about to run it under. The kernel blob dominates,
+/// but DTB (bootargs/cmdline live there), initrd/rootfs, RAM size, IPS and
+/// quiet mode all change guest-visible state too. `VERSION` is mixed in so a
+/// future layout change cannot collide with this one.
+pub fn build_fingerprint(
+    kernel: &[u8],
+    dtb: &[u8],
+    initrd: &[u8],
+    ram_size: u64,
+    ips: u64,
+    quiet: bool,
+) -> u64 {
+    fn add(h: &mut u64, bytes: &[u8]) {
+        for &b in bytes {
+            *h = (*h ^ b as u64).wrapping_mul(0x100000001b3);
+        }
+    }
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    add(&mut h, b"pi3-linux-snapshot");
+    add(&mut h, &VERSION.to_le_bytes());
+    for part in [kernel, dtb, initrd] {
+        add(&mut h, &(part.len() as u64).to_le_bytes());
+        add(&mut h, part);
+    }
+    add(&mut h, &ram_size.to_le_bytes());
+    add(&mut h, &ips.to_le_bytes());
+    add(&mut h, &[quiet as u8]);
+    h
+}
+
+/// Read the fingerprint from a blob header (no full validation). Used to
+/// give a precise error on mismatch; `restore()` still validates the rest.
+pub fn fingerprint(bytes: &[u8]) -> Option<u64> {
+    if bytes.len() < HEADER_LEN || &bytes[0..8] != MAGIC { return None; }
+    let mut b = [0u8; 8];
+    b.copy_from_slice(&bytes[40..48]);
+    Some(u64::from_le_bytes(b))
+}
 
 const S_CPU: u32 = 1;
 const S_BUS: u32 = 2;
@@ -57,7 +108,10 @@ const S_RUN: u32 = 4;
 
 // Hostile-blob caps. A real Linux snapshot has ~4 MB of SD disk, a few KB
 // of FIFOs and ~30-60 MB of sparse RAM; these are generous but bounded.
-const CAP_BYTES: usize = 256 * 1024 * 1024;
+// pi-linux expands Bus::mem to 512 MB (crate::LINUX_RAM_SIZE), so the
+// snapshot cap must cover that; 256 MB rejected every real Linux snapshot
+// with "bad snapshot header" (test/snapshot-browser.mjs).
+const CAP_BYTES: usize = 512 * 1024 * 1024;
 const CAP_SECTORS: usize = 65536;
 const CAP_ITEMS: usize = 1 << 20;
 
@@ -926,7 +980,9 @@ fn section(tag: u32, payload: Vec<u8>) -> Vec<u8> {
 
 /// Serialize the whole VM into a versioned, length-prefixed blob.
 /// Guest RAM is stored sparsely: only non-zero 4 KiB pages are emitted.
-pub fn save(cpu: &Cpu, bus: &Bus, runner: &Runner) -> Vec<u8> {
+/// `fingerprint` binds the blob to the exact kernel/DTB/initrd/IPS build it
+/// was taken from (see [`build_fingerprint`]).
+pub fn save(cpu: &Cpu, bus: &Bus, runner: &Runner, fingerprint: u64) -> Vec<u8> {
     let mut body = Vec::new();
     body.extend_from_slice(&section(S_CPU, {
         let mut w = Vec::new(); put_cpu(&mut w, cpu); w
@@ -949,6 +1005,7 @@ pub fn save(cpu: &Cpu, bus: &Bus, runner: &Runner) -> Vec<u8> {
     out.p_u64(bus.vt_us);
     out.p_u32(bus.mem.len() as u32);
     out.p_u64(total as u64);
+    out.p_u64(fingerprint);
     out.p_bytes(&body);
     out
 }
@@ -970,8 +1027,9 @@ pub fn info(bytes: &[u8]) -> Option<(u64, u64, u32)> {
     Some((insns, vt_us, ram_len))
 }
 
-/// Restore a blob produced by [`save`]. Rejects wrong magic, bad versions
-/// and truncated or malformed sections cleanly with an `Err`; on error the
+/// Restore a blob produced by [`save`]. Rejects wrong magic, bad versions,
+/// a build fingerprint mismatch and truncated or malformed sections cleanly
+/// with an `Err`; on error the
 /// supplied state is left partially overwritten (the caller should reload
 /// the guest before continuing, exactly like a failed disk image load).
 pub fn restore(
@@ -979,7 +1037,20 @@ pub fn restore(
     cpu: &mut Cpu,
     bus: &mut Bus,
     runner: &mut Runner,
+    expected_fingerprint: u64,
 ) -> Result<(), &'static str> {
+    if bytes.len() < HEADER_LEN || &bytes[0..8] != MAGIC {
+        return Err("bad snapshot header");
+    }
+    // Distinguish the two "wrong build" cases before the generic header
+    // validator (which would report both as "bad snapshot header").
+    let version = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    if version != VERSION {
+        return Err("snapshot from a different kernel/build (incompatible snapshot version)");
+    }
+    if fingerprint(bytes).ok_or("bad snapshot header")? != expected_fingerprint {
+        return Err("snapshot from a different kernel/build");
+    }
     let (_, _, _) = info(bytes).ok_or("bad snapshot header")?;
     let mut r = R::new(&bytes[HEADER_LEN..]);
     let mut seen = 0u32;
