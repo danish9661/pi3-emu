@@ -6,8 +6,52 @@
 
 use wasm_bindgen::prelude::*;
 
+use core::sync::atomic::{AtomicU32, Ordering};
+
 use crate::runner::{Runner, BTN_BIT};
 use crate::{load_elf, load_linux, Bus, Cpu, Fault};
+
+/// M-JIT env-flag modes. 0 = auto (read the env ONCE via OnceLock), 1 = on,
+/// 2 = off. M118/M120 lesson: a per-instruction getenv cost 10x the whole
+/// interpreter, so every flag is either an atomic load or a one-shot env read.
+/// The two wasm-bindgen setters let the browser/Node harness arm them where no
+/// process environment exists.
+static FBSTAT_MODE: AtomicU32 = AtomicU32::new(0);
+static JIT_DIRECT_MODE: AtomicU32 = AtomicU32::new(0);
+
+pub(crate) fn fbstat_on() -> bool {
+    match FBSTAT_MODE.load(Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => {
+            static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *ENV.get_or_init(|| std::env::var("PI3_FBSTAT").is_ok())
+        }
+    }
+}
+
+/// True when generated regions are entered with a wasm `call_indirect` (no JS
+/// frame). `PI3_WASMJIT_JS=1` keeps the old JS `jit_call` path for A/B/safety.
+pub(crate) fn jit_direct_on() -> bool {
+    match JIT_DIRECT_MODE.load(Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => {
+            static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *ENV.get_or_init(|| std::env::var("PI3_WASMJIT_JS").is_err())
+        }
+    }
+}
+
+#[wasm_bindgen]
+pub fn pi3_set_fbstat(on: bool) {
+    FBSTAT_MODE.store(if on { 1 } else { 2 }, Ordering::Relaxed);
+}
+
+#[wasm_bindgen]
+pub fn pi3_set_jit_direct(on: bool) {
+    JIT_DIRECT_MODE.store(if on { 1 } else { 2 }, Ordering::Relaxed);
+}
 
 /// Current instance for the generated wasm blocks' fallback imports.
 /// wasm-bindgen builds are single-threaded here, so raw pointers are safe
@@ -125,10 +169,86 @@ pub extern "C" fn jit_set_flags_raw(cpu_ptr: i32, f: i32) {
     }
 }
 
+// ------------------------------------------------------- fallback histogram
+/// PI3_FBSTAT: count the guest words a generated region had to hand to the
+/// interpreter. Two flat arrays (word/count) with linear probing; 4096 slots
+/// is plenty for the hot fallback set. Zero cost when the flag is off: the
+/// emitter omits the call entirely (W::fbstat), and this helper also checks
+/// the once-read flag defensively.
+const FB_SLOTS: usize = 4096;
+static mut FB_WORDS: [u32; FB_SLOTS] = [0; FB_SLOTS];
+static mut FB_COUNTS: [u32; FB_SLOTS] = [0; FB_SLOTS];
+
+#[no_mangle]
+pub extern "C" fn jit_fallback_raw(word: i32) {
+    if !fbstat_on() { return; }
+    let w = word as u32;
+    let h0 = (w.wrapping_mul(0x9E37_79B9) >> 20) as usize & (FB_SLOTS - 1);
+    unsafe {
+        for k in 0..16 {
+            let h = (h0 + k) & (FB_SLOTS - 1);
+            if FB_COUNTS[h] == 0 {
+                FB_WORDS[h] = w;
+                FB_COUNTS[h] = 1;
+                return;
+            }
+            if FB_WORDS[h] == w {
+                FB_COUNTS[h] = FB_COUNTS[h].saturating_add(1);
+                return;
+            }
+        }
+        // Table full: keep the highest counter in this probe run.
+        let mut best = h0;
+        for k in 1..16 {
+            let h = (h0 + k) & (FB_SLOTS - 1);
+            if FB_COUNTS[h] < FB_COUNTS[best] { best = h; }
+        }
+        FB_WORDS[best] = w;
+        FB_COUNTS[best] = 1;
+    }
+}
+
+/// Top 16 (word, count) pairs, flattened as [word0, count0, word1, count1, ...].
+pub(crate) fn fb_stats() -> Vec<u32> {
+    let mut v: Vec<(u32, u32)> = unsafe {
+        (0..FB_SLOTS)
+            .filter(|&i| FB_COUNTS[i] != 0)
+            .map(|i| (FB_WORDS[i], FB_COUNTS[i]))
+            .collect()
+    };
+    v.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    v.truncate(16);
+    let mut out = Vec::with_capacity(v.len() * 2);
+    for (w, c) in v {
+        out.push(w);
+        out.push(c);
+    }
+    out
+}
+
+/// Enter a generated region directly from Rust. On wasm32 a function pointer
+/// IS a table index, so transmuting the JS-published table index into a fn
+/// pointer makes the compiler emit `call_indirect` against the SAME funcref
+/// table the region was installed into — no JS frame per region call.
+#[no_mangle]
+pub extern "C" fn jit_call_region(
+    idx: i32,
+    cpu: i32,
+    bus: i32,
+    ram: i32,
+    utlb: i32,
+    budget: i32,
+) -> i32 {
+    if idx <= 0 { return -1; }
+    type RegionFn = unsafe extern "C" fn(i32, i32, i32, i32, i32) -> i32;
+    let f: RegionFn = unsafe { core::mem::transmute::<u32, RegionFn>(idx as u32) };
+    unsafe { f(cpu, bus, ram, utlb, budget) }
+}
+
 /// Table indices of the raw helpers (function pointers are table indices
 /// on wasm32), for the JIT emitter to bake into call_indirect. Order is
 /// load-bearing and matches the type indices used by `jit_wasm::assemble`:
-/// [step, fill, flags, set_flags].
+/// [step, fill, flags, set_flags, fallback].
 #[wasm_bindgen]
 pub fn jit_raw_indices() -> Vec<u32> {
     vec![
@@ -136,6 +256,7 @@ pub fn jit_raw_indices() -> Vec<u32> {
         pi3_fill_raw as *const () as usize as u32,
         jit_flags_raw as *const () as usize as u32,
         jit_set_flags_raw as *const () as usize as u32,
+        jit_fallback_raw as *const () as usize as u32,
     ]
 }
 
@@ -289,6 +410,17 @@ impl PiEmu {
         self.runner.set_wasm_jit(on);
     }
 
+    /// Browser-side arms for the flags in cpu/src/wasm.rs (the free functions
+    /// are also exported for Node). jit-glue.js reads ?fbstat / ?wasmjitjs and
+    /// calls these on `window.__pi3Emu`.
+    pub fn set_fbstat(&self, on: bool) {
+        pi3_set_fbstat(on);
+    }
+
+    pub fn set_jit_direct(&self, on: bool) {
+        pi3_set_jit_direct(on);
+    }
+
     pub fn jit_reset(&mut self) {
         self.runner.wasm_jit_reset();
     }
@@ -299,6 +431,12 @@ impl PiEmu {
         s.extend_from_slice(&[0, 0, 0, 0][s.len().min(4)..]);
         s.truncate(4);
         s
+    }
+
+    /// PI3_FBSTAT top fallback words: flattened [word, count, ...] pairs,
+    /// sorted by count (descending). Empty when the histogram is off.
+    pub fn jit_fallback_stats(&self) -> Vec<u32> {
+        crate::wasm::fb_stats()
     }
 
     /// Drain console (PL011/mini-UART TX) bytes emitted since last call.

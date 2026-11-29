@@ -50,6 +50,21 @@ extern "C" {
     fn jit_reset();
 }
 
+// Direct region entry: `jit_call_region` lives in `cpu/src/wasm.rs` and casts
+// the JS-published table index to a fn pointer, which compiles to a wasm
+// `call_indirect` on the SAME funcref table the region was installed into.
+// The `jit_call` shim above is kept for the `PI3_WASMJIT_JS=1` A/B path.
+extern "C" {
+    fn jit_call_region(
+        idx: i32,
+        cpu_ptr: i32,
+        bus_ptr: i32,
+        ram_ptr: i32,
+        utlb_ptr: i32,
+        budget: i32,
+    ) -> i32;
+}
+
 /// Total guest instructions in one compiled region. Bigger regions amortize
 /// the single wasm-module crossing over more guest instructions (the measured
 /// cost that dominates the JIT path); the runner's chunk budget still bounds
@@ -73,6 +88,7 @@ const STEP_TY: u32 = 1;      // (i32,i32,i64)->i32
 const FILL_TY: u32 = 2;      // (i32,i64)->i32
 const FLAG_TY: u32 = 3;      // (i32)->i32
 const SETFLAG_TY: u32 = 4;   // (i32,i32)->()
+const FB_TY: u32 = 5;        // (i32)->()   jit_fallback_raw(word), PI3_FBSTAT
 /// Memory/table imports do NOT occupy the function index space, so the region
 /// function is function index 0 (it is the only function in the module).
 const REGION_FN: u32 = 0;
@@ -155,9 +171,12 @@ struct W {
     off_sp_el0: u32,
     off_cur_el: u32,
     off_pc: u32,
-    /// Table indices of [step, fill, flags, set_flags] in the CORE's funcref
-    /// table, read once from `jit_raw_indices()` at compile time.
-    host: [u32; 4],
+    /// Table indices of [step, fill, flags, set_flags, fallback] in the CORE's
+    /// funcref table, read once from `jit_raw_indices()` at compile time.
+    host: [u32; 5],
+    /// PI3_FBSTAT: emit a histogram call in every fallback. Read ONCE at
+    /// compile time from the host's one-shot flag (never per instruction).
+    fbstat: bool,
     /// Guest block-entry pc -> wasm block index, built at compile time. Lets
     /// `route()` turn a statically known branch/fall-through target straight
     /// into an L_IDX constant (no wasm `i64.eq` chain in the hot dispatcher).
@@ -170,7 +189,7 @@ struct W {
 impl W {
     fn new(entries: &[u64]) -> Self {
         let v = crate::wasm::jit_raw_indices();
-        let host = [v[0], v[1], v[2], v[3]];
+        let host = [v[0], v[1], v[2], v[3], v[4]];
         W {
             c: Vec::with_capacity(2048),
             off_x: std::mem::offset_of!(crate::Cpu, x) as u32,
@@ -179,6 +198,7 @@ impl W {
             off_cur_el: std::mem::offset_of!(crate::Cpu, cur_el) as u32,
             off_pc: std::mem::offset_of!(crate::Cpu, pc) as u32,
             host,
+            fbstat: crate::wasm::fbstat_on(),
             block_idx: entries.iter().enumerate().map(|(k, &pc)| (pc, k)).collect(),
             entries: entries.to_vec(),
         }
@@ -382,7 +402,15 @@ impl W {
     /// One guest instruction via the interpreter. Status 0 continues in this
     /// block, 1 re-dispatches (the interpreter may have set pc to a region
     /// block), 2 returns -1 (bail).
-    fn fallback(&mut self, pc: u64, loop_depth: u32) {
+    fn fallback(&mut self, word: u32, pc: u64, loop_depth: u32) {
+        // PI3_FBSTAT: count the word that fell out of the emittable subset.
+        // EMISSION is gated at compile time, so the flag-off path pays nothing
+        // (no extra wasm instruction, no host call). The index is the host's
+        // runtime jit_raw_indices()[4], baked into W at compile time.
+        if self.fbstat {
+            self.i32c(word as i32);
+            self.call_host(FB_TY, 4);
+        }
         self.set_pc(pc);
         self.lget(L_CPU);
         self.lget(L_BUS);
@@ -853,7 +881,7 @@ fn emit_insn(w: &mut W, i: u32, pc: u64, loop_depth: u32) -> bool {
         let ty = bits(i, 23, 22);
         let amt = bits(i, 15, 10);
         if ty == 3 || (!sf && amt >= 32) || (!setf && (rn == 31 || rd == 31)) {
-            w.fallback(pc, loop_depth);
+            w.fallback(i, pc, loop_depth);
             return false;
         }
         if rn == 31 && (!sub || !setf) {
@@ -923,7 +951,7 @@ fn emit_insn(w: &mut W, i: u32, pc: u64, loop_depth: u32) -> bool {
         let opc = bits(i, 30, 29);
         let hw = bits(i, 22, 21);
         if opc == 1 || (!sf && hw > 1) {
-            w.fallback(pc, loop_depth);
+            w.fallback(i, pc, loop_depth);
             return false;
         }
         let imm = (bits(i, 20, 5) as u64) << (hw * 16);
@@ -1051,7 +1079,7 @@ fn emit_insn(w: &mut W, i: u32, pc: u64, loop_depth: u32) -> bool {
             w.fast_mem(1u32 << size, opc == 1, rd); // byte count (4/8), not the encoded size field (2/3)
             w.bump();
             w.op(0x05);
-            w.fallback(pc, loop_depth);
+            w.fallback(i, pc, loop_depth);
             w.op(0x0b);
             w.op(0x0b);
             return false;
@@ -1109,7 +1137,7 @@ fn emit_insn(w: &mut W, i: u32, pc: u64, loop_depth: u32) -> bool {
             w.fast_pair_mem(load, rd, rt2);
             w.bump();
             w.else_();
-            w.fallback(pc, loop_depth + 2); // inside `if` inside `else`
+            w.fallback(i, pc, loop_depth + 2); // inside `if` inside `else`
             w.end();
             w.end();
             return false;
@@ -1189,7 +1217,7 @@ fn emit_insn(w: &mut W, i: u32, pc: u64, loop_depth: u32) -> bool {
         return false;
     }
     // Everything else: one interpreted instruction, then continue.
-    w.fallback(pc, loop_depth);
+    w.fallback(i, pc, loop_depth);
     false
 }
 
@@ -1206,12 +1234,14 @@ fn assemble(body: &[u8]) -> Vec<u8> {
         m.extend_from_slice(p);
     };
     // Types: 0 = f(i32*5)->i32 (region), 1 = step, 2 = fill,
-    // 3 = jit_flags_raw(i32)->i32, 4 = jit_set_flags_raw(i32,i32)->().
-    let mut t = vec![5u8, 0x60, 5, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f];
+    // 3 = jit_flags_raw(i32)->i32, 4 = jit_set_flags_raw(i32,i32)->(),
+    // 5 = jit_fallback_raw(i32)->() (PI3_FBSTAT histogram).
+    let mut t = vec![6u8, 0x60, 5, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f];
     t.extend_from_slice(&[0x60, 3, 0x7f, 0x7f, 0x7e, 1, 0x7f]);
     t.extend_from_slice(&[0x60, 2, 0x7f, 0x7e, 1, 0x7f]);
     t.extend_from_slice(&[0x60, 1, 0x7f, 1, 0x7f]);
     t.extend_from_slice(&[0x60, 2, 0x7f, 0x7f, 0]);
+    t.extend_from_slice(&[0x60, 1, 0x7f, 0]);
     section(&mut m, 1, &t);
     // Two imports: memory and the core's funcref table. Import desc:
     //   0x01 (table kind), 0x70 (funcref/anyfunc), flags 0 (min only), min 0.
@@ -1413,14 +1443,15 @@ impl JitWasm {
         // The generated function checks it once per block, so it can never
         // execute more than `budget` instructions (runner rejects n > left).
         let budget_i32 = budget.min(i32::MAX as u64) as i32;
-        let r = jit_call(
-            idx,
-            cpu as *mut crate::Cpu as i32,
-            bus as *mut crate::Bus as i32,
-            ram,
-            utlb,
-            budget_i32,
-        );
+        let cpu_ptr = cpu as *mut crate::Cpu as i32;
+        let bus_ptr = bus as *mut crate::Bus as i32;
+        // Direct wasm->wasm call_indirect into the core's funcref table (no JS
+        // frame) by default. `PI3_WASMJIT_JS=1` keeps the old JS shim for A/B.
+        let r = if crate::wasm::jit_direct_on() {
+            unsafe { jit_call_region(idx, cpu_ptr, bus_ptr, ram, utlb, budget_i32) }
+        } else {
+            jit_call(idx, cpu_ptr, bus_ptr, ram, utlb, budget_i32)
+        };
         if r < 0 || (r as u64) > budget {
             self.bails += 1;
             return None;

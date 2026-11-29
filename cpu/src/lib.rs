@@ -222,6 +222,49 @@ pub enum Fault {
     El0Trap(u64),
 }
 
+/// S0 (4-core groundwork): one wasm-JIT micro-TLB per core. The wasm JIT
+/// emitter is BINARY-COUPLED to this layout: gen @ +0, 128 tags @ +8..+1032,
+/// 128 deltas @ +1032..+2056 (the emitter computes a slot's delta as
+/// `ENT + 1024` where ENT = +8+8*slot). Do not reorder or add padding.
+#[cfg(target_arch = "wasm32")]
+#[repr(C)]
+struct Utlb {
+    gen: u64,
+    tag: [u64; 128],
+    delta: [i64; 128],
+}
+#[cfg(target_arch = "wasm32")]
+const _: () = {
+    assert!(core::mem::size_of::<Utlb>() == 2056);
+    assert!(core::mem::offset_of!(Utlb, gen) == 0);
+    assert!(core::mem::offset_of!(Utlb, tag) == 8);
+    assert!(core::mem::offset_of!(Utlb, delta) == 1032);
+};
+
+/// Fixed number of per-core slots. `ncores` (default 1) says how many are
+/// live; all four exist so `pe()` can index safely while multicore is
+/// brought up in later stages.
+const CORE_SLOTS: usize = 4;
+
+/// Generate the active-core accessor pair for a banked scalar. `$field` is
+/// the legacy scalar shim (kept for cross-module field access); `$bank` is
+/// the real per-core storage, indexed with `pe()`. Every write mirrors into
+/// the shim so host readers are always current.
+macro_rules! bank_acc {
+    ($get:ident, $set:ident, $field:ident, $bank:ident, $t:ty) => {
+        #[inline(always)]
+        fn $get(&self) -> $t {
+            self.$bank[self.pe()]
+        }
+        #[inline(always)]
+        fn $set(&mut self, v: $t) {
+            let p = self.pe();
+            self.$bank[p] = v;
+            self.$field = v;
+        }
+    };
+}
+
 pub struct Bus {
     mem: Vec<u8>,
     pub console: Vec<u8>,
@@ -235,6 +278,14 @@ pub struct Bus {
     /// Browser-only quiet boot (loglevel=1) to avoid DOM churn from the
     /// kernel's multi-MB printk stream. Native triage leaves it false.
     pub linux_quiet: bool,
+    /// S0: number of live cores. Defaults to 1 — this milestone is a PURE
+    /// REFACTOR and no code here ever raises it. Later stages set it before
+    /// running a multicore guest. Never > CORE_SLOTS.
+    pub ncores: usize,
+    /// S0: the core whose state the scalar MMU/timer/IRQ shims expose.
+    /// `Cpu::step` calls `set_active_core(core_id)` at entry, so with the
+    /// default single core this is always 0 and every golden is unchanged.
+    active_core: usize,
     // System-timer model (BCM2837 0x3F003000), mirroring the host facade:
     // compares pulled from the window, match-pending latched with crossed
     // flags, CS writes absorbed as keep-masks (the model's inverted W1C —
@@ -789,6 +840,41 @@ pub struct Bus {
     pwm_fifo: Vec<u32>,
     pwm_ring: Vec<u32>,
     pwm_drained: u64,
+
+    // ---- S0 per-core banks -------------------------------------------------
+    // The scalar fields above remain as the ACTIVE-core window: host code in
+    // cpu/src/snapshot.rs, runner.rs and the examples reads/writes them by
+    // name, so their names and scalar types are load-bearing. Every entry
+    // here is the real per-core storage, indexed with `self.pe()`. Writes
+    // through `bset_*` mirror into the scalar shim; `set_active_core()` saves
+    // the shims into the outgoing slot and loads the incoming slot's values
+    // into the shims. With ncores==1/active_core==0 (all of S0) bank[0] and
+    // the shims are the same values at every observable point.
+    mmu_sctlr_bank: [u64; CORE_SLOTS],
+    mmu_tcr_bank: [u64; CORE_SLOTS],
+    mmu_ttbr0_bank: [u64; CORE_SLOTS],
+    mmu_ttbr1_bank: [u64; CORE_SLOTS],
+    mmu_mair_bank: [u64; CORE_SLOTS],
+    par_el1_bank: [u64; CORE_SLOTS],
+    mmu_loose_bank: [bool; CORE_SLOTS],
+    tlb_tag_bank: [[u64; 256]; CORE_SLOTS],
+    tlb_tgen_bank: [[u64; 256]; CORE_SLOTS],
+    tlb_pa_bank: [[u64; 256]; CORE_SLOTS],
+    // Raw VPN + separate generation — NEVER fold the two (M115 corruption).
+    tlb_ap_bank: [[u8; 256]; CORE_SLOTS],
+    tlb_gen_bank: [u64; CORE_SLOTS],
+    cpu_el_bank: [u8; CORE_SLOTS],
+    cntp_cval_bank: [u64; CORE_SLOTS],
+    cntp_ctl_bank: [u32; CORE_SLOTS],
+    cntp_istatus_bank: [bool; CORE_SLOTS],
+    cntp_fired_bank: [bool; CORE_SLOTS],
+    cntv_cval_bank: [u64; CORE_SLOTS],
+    cntv_ctl_bank: [u32; CORE_SLOTS],
+    local_timer_ctl_bank: [u32; CORE_SLOTS],
+    local_mbox_ctl_bank: [u32; CORE_SLOTS],
+    irq_ret_pending_bank: [bool; CORE_SLOTS],
+    #[cfg(target_arch = "wasm32")]
+    jit_utlb: [Utlb; CORE_SLOTS],
 }
 
 impl Bus {
@@ -993,10 +1079,189 @@ impl Bus {
             pwm_fifo: Vec::new(),
             pwm_ring: Vec::new(),
             pwm_drained: 0,
+            mmu_sctlr_bank: [0; CORE_SLOTS],
+            mmu_tcr_bank: [0; CORE_SLOTS],
+            mmu_ttbr0_bank: [0; CORE_SLOTS],
+            mmu_ttbr1_bank: [0; CORE_SLOTS],
+            mmu_mair_bank: [0; CORE_SLOTS],
+            par_el1_bank: [0; CORE_SLOTS],
+            mmu_loose_bank: [false; CORE_SLOTS],
+            tlb_tag_bank: [[u64::MAX; 256]; CORE_SLOTS],
+            tlb_tgen_bank: [[u64::MAX; 256]; CORE_SLOTS],
+            tlb_pa_bank: [[0; 256]; CORE_SLOTS],
+            tlb_ap_bank: [[0b111; 256]; CORE_SLOTS],
+            tlb_gen_bank: [0; CORE_SLOTS],
+            cpu_el_bank: [1; CORE_SLOTS],
+            cntp_cval_bank: [0; CORE_SLOTS],
+            cntp_ctl_bank: [0; CORE_SLOTS],
+            cntp_istatus_bank: [false; CORE_SLOTS],
+            cntp_fired_bank: [false; CORE_SLOTS],
+            cntv_cval_bank: [0; CORE_SLOTS],
+            cntv_ctl_bank: [0; CORE_SLOTS],
+            local_timer_ctl_bank: [0; CORE_SLOTS],
+            local_mbox_ctl_bank: [0; CORE_SLOTS],
+            irq_ret_pending_bank: [false; CORE_SLOTS],
+            #[cfg(target_arch = "wasm32")]
+            jit_utlb: core::array::from_fn(|_| Utlb { gen: 0, tag: [0; 128], delta: [0; 128] }),
             linux_mode: false,
             linux_quiet: false,
+            ncores: 1,
+            active_core: 0,
         };
         b
+    }
+
+    // ---- S0 active-core window -------------------------------------------
+    /// Index of the core whose state the legacy scalar shims show. In S0
+    /// this is always 0; `Cpu::step` sets it from `core_id` (also 0).
+    #[inline(always)]
+    pub fn pe(&self) -> usize {
+        self.active_core
+    }
+
+    /// Save the active scalar shims into the outgoing core's bank, switch,
+    /// then load the incoming core's bank into the shims. Calling with the
+    /// current core refreshes the bank from the shims — that picks up
+    /// direct scalar writes made by host code (snapshot restore, examples).
+    /// Clamped to CORE_SLOTS so a bad core id can never go out of bounds.
+    pub fn set_active_core(&mut self, c: usize) {
+        let c = c.min(CORE_SLOTS - 1);
+        if c == self.active_core {
+            // Same core: the internal `bset_*` writers keep the shim and
+            // bank identical, so a handful of scalar compares is enough to
+            // detect a direct host write (snapshot restore / probe) that
+            // needs a full refresh. Copying the 4x256 TLB arrays on every
+            // instruction would cost ~8 KB/step — never do that here.
+            if self.mmu_sctlr != self.mmu_sctlr_bank[c]
+                || self.cntp_ctl != self.cntp_ctl_bank[c]
+                || self.cntp_cval != self.cntp_cval_bank[c]
+                || self.tlb_gen != self.tlb_gen_bank[c]
+                || self.irq_ret_pending != self.irq_ret_pending_bank[c]
+            {
+                self.save_view();
+            }
+            return;
+        }
+        self.save_view();
+        self.active_core = c;
+        self.load_view();
+    }
+
+    fn save_view(&mut self) {
+        let p = self.pe();
+        self.mmu_sctlr_bank[p] = self.mmu_sctlr;
+        self.mmu_tcr_bank[p] = self.mmu_tcr;
+        self.mmu_ttbr0_bank[p] = self.mmu_ttbr0;
+        self.mmu_ttbr1_bank[p] = self.mmu_ttbr1;
+        self.mmu_mair_bank[p] = self.mmu_mair;
+        self.par_el1_bank[p] = self.par_el1;
+        self.mmu_loose_bank[p] = self.mmu_loose;
+        self.tlb_tag_bank[p] = self.tlb_tag;
+        self.tlb_tgen_bank[p] = self.tlb_tgen;
+        self.tlb_pa_bank[p] = self.tlb_pa;
+        self.tlb_ap_bank[p] = self.tlb_ap;
+        self.tlb_gen_bank[p] = self.tlb_gen;
+        self.cpu_el_bank[p] = self.cpu_el;
+        self.cntp_cval_bank[p] = self.cntp_cval;
+        self.cntp_ctl_bank[p] = self.cntp_ctl;
+        self.cntp_istatus_bank[p] = self.cntp_istatus;
+        self.cntp_fired_bank[p] = self.cntp_fired;
+        self.cntv_cval_bank[p] = self.cntv_cval;
+        self.cntv_ctl_bank[p] = self.cntv_ctl;
+        self.local_timer_ctl_bank[p] = self.local_timer_ctl0;
+        self.local_mbox_ctl_bank[p] = self.local_mbox_ctl0;
+        self.irq_ret_pending_bank[p] = self.irq_ret_pending;
+    }
+
+    fn load_view(&mut self) {
+        let p = self.pe();
+        self.mmu_sctlr = self.mmu_sctlr_bank[p];
+        self.mmu_tcr = self.mmu_tcr_bank[p];
+        self.mmu_ttbr0 = self.mmu_ttbr0_bank[p];
+        self.mmu_ttbr1 = self.mmu_ttbr1_bank[p];
+        self.mmu_mair = self.mmu_mair_bank[p];
+        self.par_el1 = self.par_el1_bank[p];
+        self.mmu_loose = self.mmu_loose_bank[p];
+        self.tlb_tag = self.tlb_tag_bank[p];
+        self.tlb_tgen = self.tlb_tgen_bank[p];
+        self.tlb_pa = self.tlb_pa_bank[p];
+        self.tlb_ap = self.tlb_ap_bank[p];
+        self.tlb_gen = self.tlb_gen_bank[p];
+        self.cpu_el = self.cpu_el_bank[p];
+        self.cntp_cval = self.cntp_cval_bank[p];
+        self.cntp_ctl = self.cntp_ctl_bank[p];
+        self.cntp_istatus = self.cntp_istatus_bank[p];
+        self.cntp_fired = self.cntp_fired_bank[p];
+        self.cntv_cval = self.cntv_cval_bank[p];
+        self.cntv_ctl = self.cntv_ctl_bank[p];
+        self.local_timer_ctl0 = self.local_timer_ctl_bank[p];
+        self.local_mbox_ctl0 = self.local_mbox_ctl_bank[p];
+        self.irq_ret_pending = self.irq_ret_pending_bank[p];
+    }
+
+    bank_acc!(bsctlr, set_bsctlr, mmu_sctlr, mmu_sctlr_bank, u64);
+    bank_acc!(btcr, set_btcr, mmu_tcr, mmu_tcr_bank, u64);
+    bank_acc!(bttbr0, set_bttbr0, mmu_ttbr0, mmu_ttbr0_bank, u64);
+    bank_acc!(bttbr1, set_bttbr1, mmu_ttbr1, mmu_ttbr1_bank, u64);
+    bank_acc!(bmair, set_bmair, mmu_mair, mmu_mair_bank, u64);
+    bank_acc!(bpar, set_bpar, par_el1, par_el1_bank, u64);
+    bank_acc!(bloose, set_bloose, mmu_loose, mmu_loose_bank, bool);
+    bank_acc!(bcpu_el, set_bcpu_el, cpu_el, cpu_el_bank, u8);
+    bank_acc!(bcntp_cval, set_bcntp_cval, cntp_cval, cntp_cval_bank, u64);
+    bank_acc!(bcntp_ctl, set_bcntp_ctl, cntp_ctl, cntp_ctl_bank, u32);
+    bank_acc!(bcntp_istatus, set_bcntp_istatus, cntp_istatus, cntp_istatus_bank, bool);
+    bank_acc!(bcntp_fired, set_bcntp_fired, cntp_fired, cntp_fired_bank, bool);
+    bank_acc!(bcntv_cval, set_bcntv_cval, cntv_cval, cntv_cval_bank, u64);
+    bank_acc!(bcntv_ctl, set_bcntv_ctl, cntv_ctl, cntv_ctl_bank, u32);
+    bank_acc!(bltimer, set_bltimer, local_timer_ctl0, local_timer_ctl_bank, u32);
+    bank_acc!(blmbox, set_blmbox, local_mbox_ctl0, local_mbox_ctl_bank, u32);
+    bank_acc!(birqret, set_birqret, irq_ret_pending, irq_ret_pending_bank, bool);
+
+    /// Active-core TLB generation (all regime changes go through this).
+    #[inline(always)]
+    fn bgen(&self) -> u64 {
+        self.tlb_gen_bank[self.pe()]
+    }
+    #[inline(always)]
+    fn set_bgen(&mut self, g: u64) {
+        let p = self.pe();
+        self.tlb_gen_bank[p] = g;
+        self.tlb_gen = g;
+        #[cfg(target_arch = "wasm32")]
+        { self.jit_utlb[p].gen = g; }
+    }
+
+    /// Active-core alias of the legacy scalar TLB arrays. Reads and writes
+    /// here go through `pe()`; the scalar arrays stay in sync for the
+    /// cross-module shims/probes.
+    #[inline(always)]
+    fn btlb_tag(&self, slot: usize) -> u64 {
+        self.tlb_tag_bank[self.pe()][slot]
+    }
+    #[inline(always)]
+    fn btlb_tgen(&self, slot: usize) -> u64 {
+        self.tlb_tgen_bank[self.pe()][slot]
+    }
+    #[inline(always)]
+    fn btlb_pa(&self, slot: usize) -> u64 {
+        self.tlb_pa_bank[self.pe()][slot]
+    }
+    #[inline(always)]
+    fn btlb_ap(&self, slot: usize) -> u8 {
+        self.tlb_ap_bank[self.pe()][slot]
+    }
+    #[inline(always)]
+    fn set_btlb(&mut self, slot: usize, tag: u64, tgen: u64, pa: u64, ap: u8) {
+        let p = self.pe();
+        self.tlb_tag_bank[p][slot] = tag;
+        self.tlb_tgen_bank[p][slot] = tgen;
+        self.tlb_pa_bank[p][slot] = pa & !0xfff;
+        self.tlb_ap_bank[p][slot] = ap;
+        // Legacy scalar mirrors (used by WWATCH / probes / TLBAUDIT prints).
+        self.tlb_tag[slot] = tag;
+        self.tlb_tgen[slot] = tgen;
+        self.tlb_pa[slot] = pa & !0xfff;
+        self.tlb_ap[slot] = ap;
     }
 
     /// Active RAM size: 512M in Linux mode, legacy 4M otherwise.
@@ -1332,16 +1597,16 @@ impl Bus {
     /// the guest-kernel TLBI path and by triage/differential probes that
     /// must compare a cached translation against a fresh walk.
     pub fn tlb_flush(&mut self) {
-        self.tlb_gen = self.tlb_gen.wrapping_add(1);
+        self.set_bgen(self.bgen().wrapping_add(1));
         #[cfg(target_arch = "wasm32")]
-        { self.jit_utlb_gen = self.tlb_gen; }
+        { self.jit_utlb[self.pe()].gen = self.bgen(); }
     }
 
     /// wasm-JIT host hooks (see cpu/src/jit_wasm.rs). All are wasm-only.
     #[cfg(target_arch = "wasm32")]
     pub fn jit_ram_ptr(&self) -> u32 { self.mem.as_ptr() as u32 }
     #[cfg(target_arch = "wasm32")]
-    pub fn jit_utlb_ptr(&self) -> u32 { &self.jit_utlb_gen as *const u64 as u32 }
+    pub fn jit_utlb_ptr(&self) -> u32 { &self.jit_utlb[self.pe()] as *const Utlb as u32 }
     #[cfg(target_arch = "wasm32")]
     pub fn jit_fast_ok(&self) -> bool {
         !self.wwatch_on && !self.mmio_census && !self.tlb_audit
@@ -1356,9 +1621,9 @@ impl Bus {
         let Ok((pa, _ap)) = self.translate_ap(va) else { return 0 };
         if !self.in_ram(pa & !0xfff, 1) { return 0; }
         let s = ((va >> 12) & 127) as usize;
-        self.jit_utlb_gen = self.tlb_gen;
-        self.jit_utlb_tag[s] = (va >> 12) ^ (hi << 56);
-        self.jit_utlb_delta[s] = ((pa & !0xfff) as i64).wrapping_sub((va & !0xfff) as i64);
+        self.jit_utlb[self.pe()].gen = self.bgen();
+        self.jit_utlb[self.pe()].tag[s] = (va >> 12) ^ (hi << 56);
+        self.jit_utlb[self.pe()].delta[s] = ((pa & !0xfff) as i64).wrapping_sub((va & !0xfff) as i64);
         1
     }
 
@@ -1375,29 +1640,29 @@ impl Bus {
     /// the last fill had left there).
     #[inline]
     pub fn translate_ap(&mut self, va: u64) -> Result<(u64, u8), Fault> {
-        if (self.mmu_sctlr & 1) == 0 {
+        if (self.bsctlr() & 1) == 0 {
             return Ok((va, Self::AP_OPEN));
         }
         if Self::is_device_win(va) {
             return Ok((va, Self::AP_OPEN));
         }
         let hi = (va >> 55) & 1;
-        let gen = self.tlb_gen;
+        let gen = self.bgen();
         let vpn = va >> 12;
         let slot = (vpn & 255) as usize;
         let tag = vpn ^ (hi << 56);
-        if self.tlb_tag[slot] == tag && self.tlb_tgen[slot] == gen {
-            let hit = (self.tlb_pa[slot] & !0xfff) | (va & 0xfff);
-            let ap = self.tlb_ap[slot];
+        if self.btlb_tag(slot) == tag && self.btlb_tgen(slot) == gen {
+            let hit = (self.btlb_pa(slot) & !0xfff) | (va & 0xfff);
+            let ap = self.btlb_ap(slot);
             if self.tlb_audit {
                 match self.translate_walk(va, hi != 0) {
-                    Ok((wpa, wap)) if (wpa & !0xfff) == (self.tlb_pa[slot] & !0xfff) && wap == ap => {}
+                    Ok((wpa, wap)) if (wpa & !0xfff) == (self.btlb_pa(slot) & !0xfff) && wap == ap => {}
                     other => {
                         self.tlb_audit_mismatch += 1;
                         if self.tlb_audit_mismatch < 30 {
                             eprintln!(
                                 "TLBAUDIT va=0x{:x} cached=0x{:x}/{:b} walk={:?} el={}",
-                                va, hit, ap, other.map(|(p, a)| (p, a)), self.cpu_el
+                                va, hit, ap, other.map(|(p, a)| (p, a)), self.bcpu_el()
                             );
                         }
                     }
@@ -1406,10 +1671,7 @@ impl Bus {
             return Ok((hit, ap));
         }
         let (pa, ap) = self.translate_walk(va, hi != 0)?;
-        self.tlb_tag[slot] = tag;
-        self.tlb_tgen[slot] = gen;
-        self.tlb_pa[slot] = pa & !0xfff;
-        self.tlb_ap[slot] = ap;
+        self.set_btlb(slot, tag, gen, pa, ap);
         Ok((pa, ap))
     }
 
@@ -1420,6 +1682,11 @@ impl Bus {
     /// permission bits.
     #[inline]
     pub fn translate(&mut self, va: u64) -> Result<u64, Fault> {
+        // Host probe entry (`mmu-tlb-diff`, triage): pick up any direct
+        // writes to the scalar shims before consulting the per-core bank.
+        // The hot fetch path calls `translate_ap` directly and never pays
+        // for this refresh.
+        self.save_view();
         self.translate_ap(va).map(|(pa, _)| pa)
     }
 
@@ -1437,7 +1704,7 @@ impl Bus {
     /// adding AF faults would change every trajectory).
     #[inline]
     fn perm_denied(&self, va: u64, is_write: bool, packed: u8) -> bool {
-        if self.cpu_el != 0 || packed == Self::AP_OPEN {
+        if self.bcpu_el() != 0 || packed == Self::AP_OPEN {
             return false;
         }
         let af = packed & 1;
@@ -1457,7 +1724,7 @@ impl Bus {
         let writable = if af == 1 { dbm == 1 } else { ap2 == 0 };
         if flag("PI3_PERMTRACE") {
             eprintln!("PERMCHK va=0x{:x} wr={} el={} packed={} af={} ap1={} ap2={} dbm={}",
-                va, is_write as u8, self.cpu_el, packed, af, ap1, ap2, dbm);
+                va, is_write as u8, self.bcpu_el(), packed, af, ap1, ap2, dbm);
         }
         is_write && !writable
     }
@@ -1468,11 +1735,11 @@ impl Bus {
     /// device-window fast paths.
     fn translate_walk(&self, va: u64, hi: bool) -> Result<(u64, u8), Fault> {
         let tsz = if hi {
-            ((self.mmu_tcr >> 16) & 0x3f) as u32
+            ((self.btcr() >> 16) & 0x3f) as u32
         } else {
-            (self.mmu_tcr & 0x3f) as u32
+            (self.btcr() & 0x3f) as u32
         };
-        if (self.mmu_tcr >> 14) & 3 != 0 {
+        if (self.btcr() >> 14) & 3 != 0 {
             return Err(Fault::Translation(va)); // TG0 != 4K unsupported
         }
         // NOTE (M57, verified against the live kernel's TCR 0x5000f0b5593519):
@@ -1481,7 +1748,7 @@ impl Bus {
         // so 2 means 4K-OK, not fault. Only TG1=0b00 (no granule) and
         // the 16K/64K values fault here.
         if hi {
-            let tg1 = (self.mmu_tcr >> 30) & 3;
+            let tg1 = (self.btcr() >> 30) & 3;
             if tg1 != 2 {
                 return Err(Fault::Translation(va)); // TG1 != 4K unsupported
             }
@@ -1509,9 +1776,9 @@ impl Bus {
             3
         };
         let mut base = if hi {
-            self.mmu_ttbr1 & 0x0000_FFFF_FFFF_F000
+            self.bttbr1() & 0x0000_FFFF_FFFF_F000
         } else {
-            self.mmu_ttbr0 & 0x0000_FFFF_FFFF_F000
+            self.bttbr0() & 0x0000_FFFF_FFFF_F000
         };
         loop {
             let shift = 12 + 9 * (3 - level);
@@ -1549,11 +1816,11 @@ impl Bus {
             match dty & 3 {
                 0b00 => return Err(Fault::Translation(va)),
                 0b01 if level == 3 => return Err(Fault::Translation(va)),
-                0b01 if level == 0 && !self.mmu_loose => {
+                0b01 if level == 0 && !self.bloose() => {
                     // Strict ARM: no blocks at L0.
                     return Err(Fault::Translation(va));
                 }
-                0b01 if level == 0 || self.mmu_loose => {
+                0b01 if level == 0 || self.bloose() => {
                     // Table descend (loose dialect; L0 has no blocks).
                     base = d & outmask;
                     level += 1;
@@ -1575,7 +1842,7 @@ impl Bus {
                     // 0x1771F70.
                     return Ok(((d & outmask) | (va & 0xfff), ap_bits(d)));
                 }
-                0b11 if self.mmu_loose => {
+                0b11 if self.bloose() => {
                     // Block (loose dialect).
                     let block = 1u64 << shift;
                     return Ok(((d & outmask & !(block - 1)) | (va & (block - 1)), ap_bits(d)));
@@ -1586,7 +1853,7 @@ impl Bus {
                     level += 1;
                 }
                 // 0b10: reserved in strict ARM; block/page in loose.
-                _ if !self.mmu_loose => return Err(Fault::Translation(va)),
+                _ if !self.bloose() => return Err(Fault::Translation(va)),
                 _ => {
                     if level == 3 {
                         return Ok(((d & outmask) | (va & 0xfff), ap_bits(d)));
@@ -1684,7 +1951,7 @@ impl Bus {
     /// Pi 3 uses CNTP for the clocksource tick; CNTV's program must
     /// not re-assert the line after CNTP is done).
     pub fn cntp_line(&self) -> bool {
-        (self.cntp_ctl & 1) != 0 && (self.cntp_ctl & 2) == 0 && self.cntp_istatus
+        (self.bcntp_ctl() & 1) != 0 && (self.bcntp_ctl() & 2) == 0 && self.bcntp_istatus()
     }
 
     /// M117: hardware sets ISTATUS when the ENABLED counter reaches
@@ -1693,16 +1960,16 @@ impl Bus {
     /// latch is current for both the +0x60 read arm and chunk-boundary
     /// delivery. Clear-on-write-1 lives in the CTL MSR arm.
     fn update_cntp_istatus(&mut self) {
-        if (self.cntp_ctl & 1) != 0 && !self.cntp_fired && self.cntpct >= self.cntp_cval {
-            self.cntp_istatus = true;
-            self.cntp_fired = true;
+        if (self.bcntp_ctl() & 1) != 0 && !self.bcntp_fired() && self.cntpct >= self.bcntp_cval() {
+            self.set_bcntp_istatus(true);
+            self.set_bcntp_fired(true);
         }
     }
 
     /// M117: (re)programming CVAL re-arms the match event, so an
     /// already-expired compare fires again (per DDI0487).
     fn arm_cntp_match(&mut self) {
-        self.cntp_fired = false;
+        self.set_bcntp_fired(false);
         self.update_cntp_istatus();
     }
 
@@ -1839,7 +2106,7 @@ impl Bus {
     /// M61 probe helper: local per-core timer enable cell (gates the
     /// CORE_IRQ_SRC arch-timer bits and the runner's cntp delivery).
     pub fn local_timer_ctl0_pub(&self) -> u32 {
-        self.local_timer_ctl0
+        self.bltimer()
     }
 
     /// Raw UART IRQ bits (RIS): RXINTR iff FIFO non-empty, TXINTR always.
@@ -4223,7 +4490,7 @@ impl Bus {
     /// stays the single authoritative body (unchanged semantics).
     #[inline(always)]
     pub fn read(&mut self, addr: u64, size: u64) -> Result<u64, Fault> {
-        if (self.mmu_sctlr & 1) == 0 {
+        if (self.bsctlr() & 1) == 0 {
             // MMU-off identity: same size-specialized gather as the slow
             // path's head. The MMIOTRACE probe there cannot fire for an
             // in_ram address, so nothing is skipped by handling it here.
@@ -4258,11 +4525,11 @@ impl Bus {
             let vpn = va >> 12;
             let slot = (vpn & 255) as usize;
             let tag = vpn ^ (hi << 56);
-            let gen = self.tlb_gen;
-            if self.tlb_tag[slot] == tag && self.tlb_tgen[slot] == gen {
+            let gen = self.bgen();
+            if self.btlb_tag(slot) == tag && self.btlb_tgen(slot) == gen {
                 // Exact formula from translate_ap's TLB-hit arm.
-                let pa = (self.tlb_pa[slot] & !0xfff) | (va & 0xfff);
-                let ap = self.tlb_ap[slot];
+                let pa = (self.btlb_pa(slot) & !0xfff) | (va & 0xfff);
+                let ap = self.btlb_ap(slot);
                 if self.in_ram(pa, size) && !self.perm_denied(va, false, ap) {
                     let a = pa as usize;
                     let m = &self.mem[a..a + size as usize];
@@ -4297,7 +4564,7 @@ impl Bus {
         // (all goldens + the kernel's 47k-instruction head.S prologue).
         // With MMU on, the device-window test precedes the walk so MMIO
         // never pays for a page-table walk it bypasses anyway.
-        if (self.mmu_sctlr & 1) == 0 {
+        if (self.bsctlr() & 1) == 0 {
             if self.in_ram(addr, size) {
                 // M110 size-specialized gather (was byte loop): identical
                 // value, one bounds check, constant-time per size.
@@ -5039,7 +5306,7 @@ impl Bus {
                 // val=0x102 ×11358 with the comment-only change and
                 // still ICRD=0. The stall is elsewhere: see M62h.)
                 let cntp_ok = if self.linux_mode {
-                    (self.local_timer_ctl0 & (1 << 1)) != 0 && self.cntp_line()
+                    (self.bltimer() & (1 << 1)) != 0 && self.cntp_line()
                 } else {
                     self.cntp_line()
                 };
@@ -5058,10 +5325,10 @@ impl Bus {
                 return Ok(self.local_gpu_routing as u64 & mask(size));
             }
             if Self::is_page(addr, size, LOCAL_BASE) && addr - LOCAL_BASE == 0x40 {
-                return Ok(self.local_timer_ctl0 as u64 & mask(size));
+                return Ok(self.bltimer() as u64 & mask(size));
             }
             if Self::is_page(addr, size, LOCAL_BASE) && addr - LOCAL_BASE == 0x50 {
-                return Ok(self.local_mbox_ctl0 as u64 & mask(size));
+                return Ok(self.blmbox() as u64 & mask(size));
             }
             return Ok(0); // unmodeled cells read zero, like the facade
         }
@@ -5099,7 +5366,7 @@ impl Bus {
     /// equivalent. Device windows keep their priority by delegating too.
     #[inline(always)]
     pub fn write(&mut self, addr: u64, size: u64, val: u64) -> Result<(), Fault> {
-        if (self.mmu_sctlr & 1) == 0 {
+        if (self.bsctlr() & 1) == 0 {
             // pawatch_range() is the same OnceLock lookup the slow head
             // does when unarmed; if a PI3_PAWATCH is configured we let the
             // slow path arm it and log the very first store.
@@ -5133,11 +5400,11 @@ impl Bus {
             let vpn = va >> 12;
             let slot = (vpn & 255) as usize;
             let tag = vpn ^ (hi << 56);
-            let gen = self.tlb_gen;
-            if self.tlb_tag[slot] == tag && self.tlb_tgen[slot] == gen {
+            let gen = self.bgen();
+            if self.btlb_tag(slot) == tag && self.btlb_tgen(slot) == gen {
                 // Exact formula from translate_ap's TLB-hit arm.
-                let pa = (self.tlb_pa[slot] & !0xfff) | (va & 0xfff);
-                let ap = self.tlb_ap[slot];
+                let pa = (self.btlb_pa(slot) & !0xfff) | (va & 0xfff);
+                let ap = self.btlb_ap(slot);
                 if self.in_ram(pa, size) && !self.perm_denied(va, true, ap) {
                     // No watch can be armed here (gated above), so the
                     // watch-before-scatter order of the slow path is moot.
@@ -5163,7 +5430,7 @@ impl Bus {
     #[inline(never)]
     fn write_slow(&mut self, mut addr: u64, size: u64, val: u64) -> Result<(), Fault> {
         // M58 hot-path: same MMU-off fast path as read().
-        if (self.mmu_sctlr & 1) == 0 {
+        if (self.bsctlr() & 1) == 0 {
             if self.in_ram(addr, size) {
                 // M63 write-watch (zero-cost unless armed): log any RAM
                 // store overlapping the watched PA range BEFORE applying
@@ -5428,7 +5695,7 @@ impl Bus {
                 0x20 => self.ic_en2 &= !v,
                 0x2c => {
                     if v != 0 {
-                        self.irq_ret_pending = true;
+                        self.set_birqret(true);
                     }
                 }
                 _ => {} // PENDING/BASIC absorb
@@ -6085,17 +6352,17 @@ impl Bus {
             if off == 0x00 {
                 self.mmu_ctl_cell = v;
                 if v & 1 != 0 {
-                    self.mmu_ttbr0 = (v & !0xfff) as u64;
-                    self.mmu_tcr = 16; // T0SZ=16: 48-bit VA, 4K granule
-                    self.mmu_mair = 0xff;
-                    self.mmu_sctlr |= 1;
-                    self.mmu_loose = true;
+                    self.set_bttbr0((v & !0xfff) as u64);
+                    self.set_btcr(16); // T0SZ=16: 48-bit VA, 4K granule
+                    self.set_bmair(0xff);
+                    self.set_bsctlr(self.bsctlr() | 1);
+                    self.set_bloose(true);
                 } else {
-                    self.mmu_sctlr &= !1;
-                    self.mmu_loose = false;
+                    self.set_bsctlr(self.bsctlr() & !1);
+                    self.set_bloose(false);
                 }
                 // M73 TLB: regime change bumps the generation.
-                self.tlb_gen = self.tlb_gen.wrapping_add(1);
+                self.set_bgen(self.bgen().wrapping_add(1));
             } else if off == 0x04 {
                 self.mmu_done_cell = v;
             }
@@ -6122,10 +6389,10 @@ impl Bus {
                 self.local_gpu_routing = (val & mask(size)) as u32;
             }
             if Self::is_page(addr, size, LOCAL_BASE) && addr - LOCAL_BASE == 0x40 {
-                self.local_timer_ctl0 = (val & mask(size)) as u32;
+                self.set_bltimer((val & mask(size)) as u32);
             }
             if Self::is_page(addr, size, LOCAL_BASE) && addr - LOCAL_BASE == 0x50 {
-                self.local_mbox_ctl0 = (val & mask(size)) as u32;
+                self.set_blmbox((val & mask(size)) as u32);
             }
             return Ok(()); // unmodeled cells absorb writes, like the facade
         }
@@ -6466,23 +6733,37 @@ impl Bus {
                 self.dma_last_cs_ch[ch] = self.dma_back[base];
             }
         }
-        if self.vt_ips != 0 {
-            self.vt_us += chunk_insns * 1_000_000 / self.vt_ips;
-            // Arch-timer replica of the facade's float virtual clock
-            // (same op order, so floor() agrees bit-for-bit).
-            self.vt_us_f += (chunk_insns as f64 / self.vt_ips as f64) * 1e6;
-            self.cntpct = (self.vt_us_f * 19.2).floor() as u64;
-        }
+        self.advance_virtual_time(chunk_insns);
         self.update_cntp_istatus();
+    }
+
+    /// S0 virtual-time split. `ncores == 1` (the only mode this stage
+    /// runs) executes the EXACT M41 integer-exact sequence below: `vt_us`
+    /// advances by `chunk_insns * 1e6 / vt_ips` with integer division and
+    /// `cntpct` by the identical float replica the facade uses (same op
+    /// order, so `floor()` agrees bit-for-bit). No floats near the integer
+    /// counter and no partial tails — harness budgets stay slice-even.
+    /// The counter is global; a later multicore stage decides how to split
+    /// a chunk's budget between cores before calling this.
+    #[inline]
+    pub fn advance_virtual_time(&mut self, chunk_insns: u64) {
+        if self.vt_ips == 0 {
+            return;
+        }
+        self.vt_us += chunk_insns * 1_000_000 / self.vt_ips;
+        self.vt_us_f += (chunk_insns as f64 / self.vt_ips as f64) * 1e6;
+        self.cntpct = (self.vt_us_f * 19.2).floor() as u64;
     }
 
     #[inline]
     pub fn fetch(&mut self, pc: u64) -> Result<u32, Fault> {
         // M58 hot-path: MMU-off identity (goldens + kernel prologue).
-        let pc = if (self.mmu_sctlr & 1) == 0 {
+        let pc = if (self.bsctlr() & 1) == 0 {
             pc
         } else {
-            self.translate(pc)?
+            // Hot path: use the permission-carrying walker directly, so a
+            // public-probe `save_view()` refresh is not paid per fetch.
+            self.translate_ap(pc)?.0
         };
         if self.in_ram(pc, 4) {
             let a = pc as usize;
@@ -6605,11 +6886,31 @@ pub struct Cpu {
     /// no traps — the firmware never writes it, verified by disassembly:
     /// 12 MRS reads, 0 MSR writes). FPSR reads return these bits.
     fpsr_cum: u32,
+    /// S0: hardware thread id. Appended LAST so `offset_of!` offsets of all
+    /// earlier Cpu fields (used by the wasm JIT) stay valid. 0 by default.
+    pub core_id: u8,
+    /// S0: MPIDR_EL1 value returned by MRS. 0 by default, so no golden moves.
+    pub mpidr: u64,
 }
 
 impl Cpu {
     pub fn new(entry: u64) -> Self {
-        Cpu { x: [0; 31], sp: 0, pc: entry, q: [0; 32], vbar_el1: 0, daif: 0xf, elr_el1: 0, spsr_el1: 0, spsr_el2: 0, elr_el2: 0, sp_el1: 0, cur_el: 2, spsr_el2_msrd: false, esr_el1: 0, far_el1: 0, abort_pending: false, sp_el0: 0, tpidr_el1: 0, tpidrro_el0: 0, tpidr_el0: 0, hwatch: 0, htrace: 0, excl_addr: 0, excl_val: 0, excl_size: 0, excl_valid: false, n: false, z: false, c: false, v: false, fpsr_cum: 0 }
+        Cpu { x: [0; 31], sp: 0, pc: entry, q: [0; 32], vbar_el1: 0, daif: 0xf, elr_el1: 0, spsr_el1: 0, spsr_el2: 0, elr_el2: 0, sp_el1: 0, cur_el: 2, spsr_el2_msrd: false, esr_el1: 0, far_el1: 0, abort_pending: false, sp_el0: 0, tpidr_el1: 0, tpidrro_el0: 0, tpidr_el0: 0, hwatch: 0, htrace: 0, excl_addr: 0, excl_val: 0, excl_size: 0, excl_valid: false, n: false, z: false, c: false, v: false, fpsr_cum: 0, core_id: 0, mpidr: 0 }
+    }
+
+    /// S0: build a core with an explicit id/affinity. Default `new()` keeps
+    /// id 0, MPIDR 0 — this is the hook a later multicore stage uses to
+    /// create Cpu 1..3 (MPIDR_EL1 affinity0 = core id).
+    pub fn with_core(entry: u64, id: usize) -> Self {
+        let mut c = Self::new(entry);
+        c.set_linux_core(id);
+        c
+    }
+
+    /// S0: retarget an existing Cpu. MPIDR_EL1 affinity0 = id (Aff0 bits).
+    pub fn set_linux_core(&mut self, id: usize) {
+        self.core_id = (id.min(CORE_SLOTS - 1)) as u8;
+        self.mpidr = self.core_id as u64;
     }
 
     /// M56 Linux-track reset: ARM64 boot protocol regs (x0=DTB PA,
@@ -7256,6 +7557,10 @@ impl Cpu {
     }
 
     pub fn step(&mut self, bus: &mut Bus) -> Result<(), Fault> {
+        // S0: select this core's MMU/timer/IRQ window. With the default
+        // core_id 0 this is a no-op that only refreshes bank[0] from the
+        // scalar shims — no observable change to any existing guest.
+        bus.set_active_core(self.core_id as usize);
         let pc = self.pc;
         // TRIAGE (PI3_EL0TRACE): trace every EL0 (userspace) pc.
         if flag("PI3_EL0TRACE") && self.cur_el == 0 {
@@ -7269,7 +7574,7 @@ impl Cpu {
         }
         // M113-TRUE: publish the exception level so Bus::read/write can
         // apply the EL0-only half of the descriptor AP rules.
-        bus.cpu_el = self.cur_el as u8;
+        bus.set_bcpu_el(self.cur_el as u8);
         // Debug: the current pc, so WWATCH/VALWATCH lines can name the
         // storing instruction directly.
         bus.cpu_pc = self.pc;
@@ -7462,8 +7767,8 @@ impl Cpu {
                         String::new()
                     };
                     eprintln!("FAULTKIND {} va=0x{:x} el0={} cpu_el={} tlb_ap={} walk={:?} in_ram={}{}\n{}",
-                        kind, a, el0_origin as u8, bus.cpu_el,
-                        bus.tlb_ap[slot],
+                        kind, a, el0_origin as u8, bus.bcpu_el(),
+                        bus.btlb_ap(slot),
                         w.as_ref().map(|(pa, ap)| (*pa, *ap)),
                         w.as_ref().map(|(pa, _)| bus.in_ram(*pa, 8)).unwrap_or(false),
                         slotinfo,
@@ -8291,7 +8596,7 @@ impl Cpu {
                     if flag("PI3_FAULTKIND") {
                         eprintln!("LOADFAIL pc=0x{:x} arg=0x{:x} size={} err={:?} in_ram_arg={} tlbhit={}",
                             _pc, addr, nbytes, e, bus.in_ram(addr, nbytes) as u8,
-                            (bus.tlb_tag[((addr >> 12) & 255) as usize] == ((addr >> 12) ^ (((addr >> 55) & 1) << 56))) as u8);
+                            (bus.btlb_tag(((addr >> 12) & 255) as usize) == ((addr >> 12) ^ (((addr >> 55) & 1) << 56))) as u8);
                     }
                     Fault::UnmappedData(addr)
                 })?;
@@ -8735,7 +9040,7 @@ impl Cpu {
             // real TLBIs fall into the DC arms below (harmless NOP
             // today, stale TLB tomorrow).
             if op0 == 1 && op1 == 0 && crn == 8 {
-                bus.tlb_gen = bus.tlb_gen.wrapping_add(1);
+                bus.set_bgen(bus.bgen().wrapping_add(1));
                 return Ok(());
             }
             // M97 AT-PAR (upstream fault.c is_spurious_el1_translation_
@@ -8753,11 +9058,11 @@ impl Cpu {
             if op0 == 1 && op1 == 0 && crn == 7 && crm == 8 && op2 < 4 {
                 let va = self.r(w & 31);
                 match bus.translate_walk(va, (va >> 55) & 1 != 0) {
-                    Ok(_) => bus.par_el1 = 0, // F clear: spurious
+                    Ok(_) => bus.set_bpar(0), // F clear: spurious
                     Err(_) => {
                         // F set + FST=translation-fault class (0b000100
                         // L0: matches our Translation() miss shape).
-                        bus.par_el1 = 1 | (0x04 << 1);
+                        bus.set_bpar(1 | (0x04 << 1));
                     }
                 }
                 return Ok(());
@@ -8781,7 +9086,7 @@ impl Cpu {
                     // the TLB) revalidate. DC CVAC/CIVAC are D-side only:
                     // no bump (data writes never invalidate code).
                     if crm == 5 {
-                        bus.tlb_gen = bus.tlb_gen.wrapping_add(1);
+                        bus.set_bgen(bus.bgen().wrapping_add(1));
                     }
                     return Ok(()); // DC CVAC/CIVAC, IC IVAU: NOP
                 }
@@ -8821,27 +9126,27 @@ impl Cpu {
                 let v = self.r(rd);
                 if l == 0 {
                     if crn == 2 && op2 == 0 {
-                        bus.mmu_ttbr0 = v;
+                        bus.set_bttbr0(v);
                     } else if crn == 2 && op2 == 1 {
-                        bus.mmu_ttbr1 = v;
+                        bus.set_bttbr1(v);
                     } else if crn == 2 && op2 == 2 {
-                        bus.mmu_tcr = v;
+                        bus.set_btcr(v);
                     } else if crn == 1 && op2 == 0 {
-                        bus.mmu_sctlr = v;
+                        bus.set_bsctlr(v);
                     }
                     // M73 TLB: any regime change bumps the generation
                     // (the TLB tag folds gen-low-8; without this a
                     // stale entry from the old regime would hit).
-                    bus.tlb_gen = bus.tlb_gen.wrapping_add(1);
+                    bus.set_bgen(bus.bgen().wrapping_add(1));
                 } else if crn == 2 && op2 == 0 {
-                    self.w(rd, bus.mmu_ttbr0, true);
+                    self.w(rd, bus.bttbr0(), true);
                 } else if crn == 2 && op2 == 1 {
-                    let v = bus.mmu_ttbr1;
+                    let v = bus.bttbr1();
                     self.w(rd, v, true);
                 } else if crn == 2 && op2 == 2 {
-                    self.w(rd, bus.mmu_tcr, true);
+                    self.w(rd, bus.btcr(), true);
                 } else if crn == 1 && op2 == 0 {
-                    self.w(rd, bus.mmu_sctlr, true);
+                    self.w(rd, bus.bsctlr(), true);
                 }
             } else if op0 == 3 && op1 == 0 && crn == 10 && crm == 2 && op2 == 0 {
                 // MAIR_EL1 {3,0,10,2,0}: recorded, never consulted —
@@ -8849,10 +9154,10 @@ impl Cpu {
                 // invalidates" invariant audit-proof; costs one add
                 // per MAIR write, of which the kernel does ~2 at boot).
                 if l == 0 {
-                    bus.mmu_mair = self.r(rd);
-                    bus.tlb_gen = bus.tlb_gen.wrapping_add(1);
+                    bus.set_bmair(self.r(rd));
+                    bus.set_bgen(bus.bgen().wrapping_add(1));
                 } else {
-                    let v = bus.mmu_mair;
+                    let v = bus.bmair();
                     self.w(rd, v, true);
                 }
             } else if op0 == 3 && op1 == 0 && crn == 4 && crm == 0 && (op2 == 0 || op2 == 1) {
@@ -8947,9 +9252,9 @@ impl Cpu {
                 // (M97 — F=bit0, FST=bits[6:1]). MRS reads the latch;
                 // MSR writes it through (hardware allows; harmless).
                 if l != 0 {
-                    self.w(rd, bus.par_el1, true);
+                    self.w(rd, bus.bpar(), true);
                 } else {
-                    bus.par_el1 = self.r(rd);
+                    bus.set_bpar(self.r(rd));
                 }
             } else if op0 == 3 && op1 == 3 && crn == 4 && crm == 2 && op2 == 1 {
                 // DAIF {3,3,4,2,1} MRS=0xD53B4220/MSR=0xD51B4220:
@@ -9005,10 +9310,10 @@ impl Cpu {
                     let v = self.r(rd);
                     if op2 == 0 {
                         // TVAL: CVAL = counter + value (32-bit offset).
-                        bus.cntp_cval = bus.cntpct.wrapping_add(v & 0xffff_ffff);
+                        bus.set_bcntp_cval(bus.cntpct.wrapping_add(v & 0xffff_ffff));
                         bus.arm_cntp_match();
                         if flag("PI3_TIMERTRACE") {
-                            eprintln!("TMRMSR CNTP_TVAL=0x{:x} cval=0x{:x} cntpct=0x{:x}", v & 0xffff_ffff, bus.cntp_cval, bus.cntpct);
+                            eprintln!("TMRMSR CNTP_TVAL=0x{:x} cval=0x{:x} cntpct=0x{:x}", v & 0xffff_ffff, bus.bcntp_cval(), bus.cntpct);
                         }
                     } else if op2 == 1 {
                         // M62: store ALL THREE bits (ENABLE|IMASK|ISTATUS
@@ -9031,16 +9336,16 @@ impl Cpu {
                         // source latched on after the first compare and
                         // the local-block ffs dispatch never reached the
                         // GPU (bit 8) line.
-                        bus.cntp_ctl = (v & 0x3) as u32;
+                        bus.set_bcntp_ctl((v & 0x3) as u32);
                         if (v & 0x4) != 0 {
-                            bus.cntp_istatus = false;
+                            bus.set_bcntp_istatus(false);
                         }
                         bus.update_cntp_istatus();
                         if flag("PI3_TIMERTRACE") {
-                            eprintln!("TMRMSR CNTP_CTL=0x{:x} istatus={} pc=0x{:x}", v & 0x7, bus.cntp_istatus as u8, self.pc);
+                            eprintln!("TMRMSR CNTP_CTL=0x{:x} istatus={} pc=0x{:x}", v & 0x7, bus.bcntp_istatus() as u8, self.pc);
                         }
                     } else if op2 == 2 {
-                        bus.cntp_cval = v;
+                        bus.set_bcntp_cval(v);
                         bus.arm_cntp_match();
                         if flag("PI3_TIMERTRACE") {
                             eprintln!("TMRMSR CNTP_CVAL=0x{:x} cntpct=0x{:x}", v, bus.cntpct);
@@ -9052,13 +9357,13 @@ impl Cpu {
                     // value (see the MSR arm above); ISTATUS (bit 2) is
                     // computed live. Old code computed ENABLE|ISTATUS
                     // only, so a guest-set IMASK read back clear.
-                    let mut c = bus.cntp_ctl & 0x3;
-                    if bus.cntp_istatus {
+                    let mut c = bus.bcntp_ctl() & 0x3;
+                    if bus.bcntp_istatus() {
                         c |= 1 << 2;
                     }
                     if flag("PI3_TIMERTRACE") {
                         eprintln!("TMRMRS CNTP_CTL=0x{:x} stored=0x{:x} fired={} cval=0x{:x} cntpct=0x{:x} pc=0x{:x}",
-                            c, bus.cntp_ctl, bus.cntp_fired as u8, bus.cntp_cval, bus.cntpct, self.pc);
+                            c, bus.bcntp_ctl(), bus.bcntp_fired() as u8, bus.bcntp_cval(), bus.cntpct, self.pc);
                     }
                     self.w(rd, c as u64, true);
                 }
@@ -9075,24 +9380,24 @@ impl Cpu {
                 if l == 0 {
                     let v = self.r(rd);
                     if op2 == 0 {
-                        bus.cntv_cval = bus.cntpct.wrapping_add(v & 0xffff_ffff);
+                        bus.set_bcntv_cval(bus.cntpct.wrapping_add(v & 0xffff_ffff));
                         if flag("PI3_TIMERTRACE") {
-                            eprintln!("TMRMSR CNTV_TVAL=0x{:x} cval=0x{:x}", v & 0xffff_ffff, bus.cntv_cval);
+                            eprintln!("TMRMSR CNTV_TVAL=0x{:x} cval=0x{:x}", v & 0xffff_ffff, bus.bcntv_cval());
                         }
                     } else if op2 == 1 {
-                        bus.cntv_ctl = (v & 1) as u32;
+                        bus.set_bcntv_ctl((v & 1) as u32);
                         if flag("PI3_TIMERTRACE") {
                             eprintln!("TMRMSR CNTV_CTL=0x{:x}", v & 1);
                         }
                     } else if op2 == 2 {
-                        bus.cntv_cval = v;
+                        bus.set_bcntv_cval(v);
                         if flag("PI3_TIMERTRACE") {
                             eprintln!("TMRMSR CNTV_CVAL=0x{:x}", v);
                         }
                     }
                 } else if op2 == 1 {
-                    let mut c = bus.cntv_ctl & 1;
-                    if bus.cntpct >= bus.cntv_cval {
+                    let mut c = bus.bcntv_ctl() & 1;
+                    if bus.cntpct >= bus.bcntv_cval() {
                         c |= 1 << 2;
                     }
                     self.w(rd, c as u64, true);
@@ -9161,10 +9466,12 @@ impl Cpu {
                     self.w(rd, 0x4, true);
                 }
             } else if op0 == 3 && op1 == 0 && crn == 0 && crm == 0 && op2 == 5 {
-                // MPIDR_EL1 {3,0,0,0,5} MRS=0xD53800A1: single core 0,
-                // like the old facade unicorn core (affinity 0).
+                // MPIDR_EL1 {3,0,0,0,5} MRS=0xD53800A1. S0: `mpidr` is
+                // 0 by default (Cpu::new / linux_reset / every guest), so
+                // all goldens stay byte-identical; a later multicore stage
+                // can give each Cpu its own affinity via `with_core`.
                 if l != 0 {
-                    self.w(rd, 0, true);
+                    self.w(rd, self.mpidr, true);
                 }
             } else if op0 == 3 && op1 == 0 && crn == 0 && crm == 0 && (op2 == 0 || op2 == 6) {
                 // MIDR_EL1 {3,0,0,0,0} MRS=0xD5380000 / REVIDR_EL1
@@ -11973,7 +12280,7 @@ pub fn load_linux(
     // cached translations and TBs can never validate against the new
     // image. (Also fixes a latent pre-TB issue: re-loading without this
     // left stale TLB hits across images.)
-    bus.tlb_gen = bus.tlb_gen.wrapping_add(1);
+    bus.set_bgen(bus.bgen().wrapping_add(1));
     load_raw(bus, LINUX_KERNEL_PA, kernel, "kernel")?;
     // TRIAGE (M117): the guest reserves only [_stert, _etext) — the boot
     // log reports 11968K of "kernel code" — but the blob we load is
