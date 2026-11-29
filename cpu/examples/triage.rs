@@ -4,7 +4,11 @@
 // M57: PI3_TRACE=1 dumps the post-MMU instruction trace (pc + ESR/TCR/
 // TTBRs + faulting VA + page-walk), so the next gap is root-caused by
 // execution, never by reading.
-use pi_cpu::{load_linux, runner::Runner, Bus, Cpu, LINUX_DTB_PA};
+use pi_cpu::{
+    load_linux, pchist_count_range, pchist_enabled, pchist_misses, pchist_reset,
+    pchist_top_pcs, pchist_top_pcs_for_word, pchist_top_regions, pchist_top_words,
+    pchist_total, runner::Runner, Bus, Cpu, LINUX_DTB_PA,
+};
 
 fn esc(s: &[u8]) -> String {
     let mut o = String::new();
@@ -51,6 +55,43 @@ fn scan_milestones(console: &[u8], from: usize, first_n: &mut [u64; 6], n: u64) 
     }
 }
 
+/// M137: map an executed PC to its kernel-image offset / guest PA.
+/// The pi-cpu Linux image is linked at 0xffffffc008000000 and loaded at PA
+/// 0x200000; userspace (low-half) PCs have no image offset.
+const KERNEL_VA_BASE: u64 = 0xffff_ffc0_0800_0000;
+const KERNEL_PA_BASE: u64 = 0x20_0000;
+fn pc_place(pc: u64) -> String {
+    if pc >= KERNEL_VA_BASE {
+        let off = pc - KERNEL_VA_BASE;
+        format!("off=0x{:x} pa=0x{:x}", off, KERNEL_PA_BASE + off)
+    } else {
+        "off=user".to_string()
+    }
+}
+
+/// M137: dump the PI3_PCHIST tables. Host-side only; no guest state change.
+fn dump_pchist() {
+    if !pchist_enabled() { return; }
+    println!("pchist\ttotal={} misses={}", pchist_total(), pchist_misses());
+    // M137: the whole ftrace eval-map updater (kernel VA base + 0x1cfc50
+    // .. +0x1d0060, PA 0x3cfc50..0x3d0060). The per-word census only saw
+    // individual hot instructions; this sums the entire function.
+    let (n, pcs) = pchist_count_range(0xffff_ffc0_081c_fc50, 0xffff_ffc0_081d_0060);
+    println!("pchist-range\ttrace_event_eval_update insns={} pcs={} off=0x1cfc50..0x1d0060", n, pcs);
+    for (base, count) in pchist_top_regions(12) {
+        println!("pchist-region\tva=0x{:x} count={} {}", base, count, pc_place(base));
+    }
+    for (pc, word, count) in pchist_top_pcs(16) {
+        println!("pchist-pc\tpc=0x{:x} word=0x{:08x} count={} {}", pc, word, count, pc_place(pc));
+    }
+    for (word, count) in pchist_top_words(12) {
+        println!("pchist-word\tword=0x{:08x} count={}", word, count);
+        for (pc, pc_count) in pchist_top_pcs_for_word(word, 4) {
+            println!("pchist-wordpc\tword=0x{:08x} pc=0x{:x} count={} {}", word, pc, pc_count, pc_place(pc));
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let dtb_end: usize = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(32753);
@@ -92,6 +133,22 @@ fn main() {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
+    // M137: clear the PC histogram before the measurement run (env-gated).
+    pchist_reset();
+    // M137 host-only: PI3_CMD=<shell command> is typed into the guest's
+    // PL011 one byte per chunk after PI3_CMDAT instructions (default just
+    // after the shell prompt). Used to ask the guest itself for
+    // /proc/kallsyms when naming a hot PC — no core/guest-visible change
+    // when unset (the default path is byte-identical).
+    let mut cmd_bytes: Vec<u8> = std::env::var("PI3_CMD").map(|s| {
+        let mut v = s.into_bytes();
+        v.push(b'\n');
+        v
+    }).unwrap_or_default();
+    let cmd_at: u64 = std::env::var("PI3_CMDAT")
+        .ok().and_then(|v| v.parse().ok()).unwrap_or(1_390_000_000);
+    let cmd_len = cmd_bytes.len();
+    let mut cmd_i = 0usize;
     let mut first_n = [0u64; 6];
     if every == 0 {
         // With a key schedule the loop must stay chunked so the byte is
@@ -139,6 +196,13 @@ fn main() {
                 let clen = bus.console.len();
                 runner.run_to(&mut cpu, &mut bus, (runner.n + 4096).min(budget));
                 scan_milestones(&bus.console, clen, &mut first_n, runner.n);
+                if cmd_i < cmd_len && runner.n >= cmd_at {
+                    for _ in 0..8 {
+                        if cmd_i >= cmd_len { break; }
+                        bus.uart0_push(cmd_bytes[cmd_i]);
+                        cmd_i += 1;
+                    }
+                }
             }
         }
     } else {
@@ -247,6 +311,9 @@ fn main() {
                 bus.uart_rx_state_pub(), bus.ic_en2_pub(), cpu.daif);
         }
     }
+    // M137: dump before any PI3_TRACE replay, so only the measured run
+    // contributes to the histogram.
+    dump_pchist();
     // M57 post-MMU trace: re-run step-by-step from reset and dump the
     // last K insns before the fault (pc + raw word + ESR/TCR/TTBRs),
     // plus a page-walk of the faulting VA. PI3_TRACE=1 enables.

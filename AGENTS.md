@@ -3210,6 +3210,14 @@ Two implementations aimed at this were tried and REVERTED (tree back to HEAD, no
 
 The dominant post-boot shell fallback words are PAC/AUT hints (~40% of fallbacks), a family already measured at 0.94× in M132. The remaining path to 60–100 MIPS on Linux is a wider, proven codegen tier or reducing that loop's guest instructions — not another unproven micro-optimization.
 
+### M137 — ftrace eval-map parser found and skipped: boot 1.39B -> 446M instructions
+
+- `PI3_PCHIST` (env-gated, both NAMES lists in sync, zero cost when off) located the ~61 M-iteration loop from M136 at VA `0xffffffc0081cfd60` (kernel offset +0x1c0000). Decoding the kernel's kallsyms tables in-place identified it exactly as **`trace_event_eval_update`** (symbol 7481 @0x1cfc50), called from `trace_module_notify`/`eval_map_work_func`: it scans every ftrace event's `print_fmt` byte-by-byte for eval maps (quote/escape/digit handling). It consumed ~870 M of 1.5 B boot instructions (58%).
+- **Bootargs fix:** added `trace_eval_init` to `initcall_blacklist` (no kernel rebuild, no device/DTB change — DTB/device blacklists were an honest negative because eval maps are built-in). Measured `first ~ # n=` 1,386,958,848 → **445,980,672 (−68%)**; `VFS: Mounted root` 1, `Run /bin/sh` 1, zero panic/segfault/`err -110`. Browser cold boot **21.9 s** (was 54.8 s); snapshot restore 3.19 s unchanged. 20M pin byte-identical (`pc=0xffffffc0082de4a8 x0=0xffffffc0095bcf48 fault=null`); full-boot gate tightened to prompt <=600M. DTB/device changes cannot remove this loop — do not retry.
+- `test/wasm-flags-bench.mjs` adds a frozen-HEAD, best-of-5/7 interleaved A/B for compiler flags. Results: simd128/bulk-memory subset ~1.03x median (no win); exact flag list with `-reference-types` cannot link wasm-bindgen; `opt-level=z` 0.82x; `panic=abort` byte-identical wasm; native `target-cpu=native` 0.97x. No build file changed.
+- Deep research (sbc-emu/v64/kwemu/hyper9): the untried technique with the strongest measured analogue is **full 4 KiB page-wasm compilation + ~2000-instruction page hotness + large table** (v64: 26.2 -> 122.8 MIPS, 238 s -> 35 s Alpine boot). It differs from our 24-BB/256-insn region JIT. Next experiment if more host MIPS is wanted: page tier behind an opt-in, boot JIT stays off, 11/11 differential + >=4 alternating pairs on the post-boot shell, >=10% median or revert.
+- Battery: smoke 25/25, fuzzer 1218/1218 both, simd 309/309, mmu-tlb 18/18, pw-pi-linux 8/8, snapshot E2E ok.
+
 ## Key risks (M49: unicorn retired — the first two risks below are closed)
 
 - ~~Core patch (Phase 1) is the big unknown~~ CLOSED by the M49 removal:

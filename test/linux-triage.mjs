@@ -74,7 +74,9 @@ if (Number(budget) >= 1_000_000_000) {
   const prompt = firstN('~ #');
   const checks = [
     ['prompt reached', prompt > 0],
-    ['prompt <= 1600000000 insns', prompt > 0 && prompt <= 1_600_000_000],
+    // M137: blacklisting trace_eval_init removed the ftrace eval-map
+    // parser loop (58% of boot); the prompt now lands at ~446M insns.
+    ['prompt <= 600000000 insns', prompt > 0 && prompt <= 600_000_000],
     ['VFS: Mounted root', count('VFS: Mounted root') >= 1],
     ['Run /bin/sh as init process', firstN('Run /bin/sh as init process') > 0],
     ['no Kernel panic', count('Kernel panic') === 0],

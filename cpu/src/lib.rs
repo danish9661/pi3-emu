@@ -36,7 +36,7 @@ fn flags() -> u64 {
             "PI3_KTAIL", "PI3_MMIOTRACE", "PI3_PERMTRACE", "PI3_SVCTRACE",
             "PI3_THERMTRACE", "PI3_TIMERTRACE", "PI3_TLBAUDIT", "PI3_PTW",
             "PI3_POISON", "PI3_JITTRACE", "SDTRACE", "USBTRACE", "WWATCH", "PI3_VAWATCH", "PI3_DMAWATCH",
-            "PI3_IPITRACE",
+            "PI3_IPITRACE", "PI3_PCHIST",
         ];
         let mut mask = 0u64;
         for (i, k) in names.iter().enumerate() {
@@ -84,7 +84,7 @@ fn flag(name: &str) -> bool {
         "PI3_KTAIL", "PI3_MMIOTRACE", "PI3_PERMTRACE", "PI3_SVCTRACE",
         "PI3_THERMTRACE", "PI3_TIMERTRACE", "PI3_TLBAUDIT", "PI3_PTW",
         "PI3_POISON", "PI3_JITTRACE", "SDTRACE", "USBTRACE", "WWATCH",
-        "PI3_VAWATCH", "PI3_DMAWATCH", "PI3_IPITRACE",
+        "PI3_VAWATCH", "PI3_DMAWATCH", "PI3_IPITRACE", "PI3_PCHIST",
     ];
     // Constant-folded when `name` is a literal: the compiler reduces the
     // index loop at compile time, so the runtime cost is one atomic load.
@@ -101,6 +101,215 @@ fn flag(name: &str) -> bool {
         return false;
     }
     flags() & (1u64 << bit) != 0
+}
+
+// M137 — executed-PC histogram (PI3_PCHIST).  The M136 instruction census
+// showed one ~61 M-iteration kernel loop but could not name its function:
+// raw opcode counts have no address.  This records, for every *executed*
+// instruction (post-fetch, pre-exec), (a) the 64 KiB-aligned PC region,
+// (b) the exact PC together with its raw word, and (c) the raw word itself.
+// The tables are fixed-size direct-mapped arrays with short linear probing
+// (no allocation, no hashing library) so the enabled path stays cheap;
+// the disabled path is exactly one `flag()` atomic+mask per instruction.
+// State lives here, NOT in Bus/Cpu — snapshot v3 and all guest-visible
+// state stay byte-identical.  Native only: the JIT path calls exec()
+// directly and is not counted (triage always runs the interpreter).
+mod pchist {
+    use std::sync::{Mutex, OnceLock};
+
+    const PC_SLOTS: usize = 1 << 20;     // exact PCs (~25 MB)
+    const WORD_SLOTS: usize = 1 << 18;  // distinct raw words (~4 MB)
+    const REGION_SLOTS: usize = 1 << 14; // 64 KiB regions (~256 KB)
+    const PROBE: usize = 8;
+
+    #[derive(Clone, Copy)]
+    pub(super) struct PcSlot { pub(super) pc: u64, pub(super) word: u32, pub(super) count: u64 }
+    #[derive(Clone, Copy)]
+    pub(super) struct WordSlot { pub(super) word: u64, pub(super) count: u64 }
+    #[derive(Clone, Copy)]
+    pub(super) struct RegionSlot { pub(super) base: u64, pub(super) count: u64 }
+
+    pub(super) struct Hist {
+        pub(super) pcs: Vec<PcSlot>,
+        pub(super) words: Vec<WordSlot>,
+        pub(super) regions: Vec<RegionSlot>,
+        pub(super) total: u64,
+        pub(super) misses: u64, // probe exhausted (table full) — total still counts
+    }
+
+    impl Hist {
+        fn new() -> Self {
+            Self {
+                pcs: vec![PcSlot { pc: 0, word: 0, count: 0 }; PC_SLOTS],
+                words: vec![WordSlot { word: 0, count: 0 }; WORD_SLOTS],
+                regions: vec![RegionSlot { base: 0, count: 0 }; REGION_SLOTS],
+                total: 0,
+                misses: 0,
+            }
+        }
+        pub(super) fn clear(&mut self) {
+            for s in self.pcs.iter_mut() { s.count = 0; }
+            for s in self.words.iter_mut() { s.count = 0; }
+            for s in self.regions.iter_mut() { s.count = 0; }
+            self.total = 0;
+            self.misses = 0;
+        }
+    }
+
+    static H: OnceLock<Mutex<Hist>> = OnceLock::new();
+
+    #[inline(always)]
+    fn hash(x: u64) -> usize {
+        (x ^ (x >> 23)).wrapping_mul(0x9e37_79b9_7f4a_7c15) as usize
+    }
+
+    pub(super) fn hist() -> &'static Mutex<Hist> {
+        H.get_or_init(|| Mutex::new(Hist::new()))
+    }
+
+    /// Called from `Cpu::step` only while PI3_PCHIST is set (see flags()).
+    #[inline(always)]
+    pub(super) fn record(pc: u64, word: u32) {
+        let mut h = hist().lock().unwrap();
+        h.total += 1;
+
+        let mask = PC_SLOTS - 1;
+        let mut i = hash(pc) & mask;
+        let mut hit = false;
+        for _ in 0..PROBE {
+            let s = &mut h.pcs[i];
+            if s.count == 0 {
+                *s = PcSlot { pc, word, count: 1 };
+                hit = true;
+                break;
+            }
+            if s.pc == pc {
+                s.count += 1;
+                hit = true;
+                break;
+            }
+            i = (i + 1) & mask;
+        }
+        if !hit { h.misses += 1; }
+
+        let mask = WORD_SLOTS - 1;
+        let mut i = hash(word as u64) & mask;
+        let mut hit = false;
+        for _ in 0..PROBE {
+            let s = &mut h.words[i];
+            if s.count == 0 {
+                *s = WordSlot { word: word as u64, count: 1 };
+                hit = true;
+                break;
+            }
+            if s.word == word as u64 {
+                s.count += 1;
+                hit = true;
+                break;
+            }
+            i = (i + 1) & mask;
+        }
+        if !hit { h.misses += 1; }
+
+        let base = pc & !0xffff;
+        let mask = REGION_SLOTS - 1;
+        let mut i = hash(base) & mask;
+        for _ in 0..PROBE {
+            let s = &mut h.regions[i];
+            if s.count == 0 {
+                *s = RegionSlot { base, count: 1 };
+                break;
+            }
+            if s.base == base {
+                s.count += 1;
+                break;
+            }
+            i = (i + 1) & mask;
+        }
+    }
+}
+
+/// PI3_PCHIST is set (flag read once, cached with every other trace flag).
+pub fn pchist_enabled() -> bool { flag("PI3_PCHIST") }
+
+/// Clear all histogram tables.  Call before a measurement run.
+pub fn pchist_reset() {
+    if pchist_enabled() {
+        pchist::hist().lock().unwrap().clear();
+    }
+}
+
+/// Total executed instructions counted while the histogram was active.
+pub fn pchist_total() -> u64 {
+    pchist::hist().lock().unwrap().total
+}
+
+/// Probe-exhaustion count (nonzero only if a table filled up).
+pub fn pchist_misses() -> u64 {
+    pchist::hist().lock().unwrap().misses
+}
+
+/// Top `n` 64 KiB-aligned PC regions as (base, count), descending.
+pub fn pchist_top_regions(n: usize) -> Vec<(u64, u64)> {
+    let h = pchist::hist().lock().unwrap();
+    let mut top: Vec<(u64, u64)> = Vec::new();
+    for s in h.regions.iter().filter(|s| s.count != 0) {
+        insert_top(&mut top, (s.base, s.count), n, |e| e.1);
+    }
+    top
+}
+
+/// Top `n` exact PCs as (pc, raw_word, count), descending.
+pub fn pchist_top_pcs(n: usize) -> Vec<(u64, u32, u64)> {
+    let h = pchist::hist().lock().unwrap();
+    let mut top: Vec<(u64, u32, u64)> = Vec::new();
+    for s in h.pcs.iter().filter(|s| s.count != 0) {
+        insert_top(&mut top, (s.pc, s.word, s.count), n, |e| e.2);
+    }
+    top
+}
+
+/// Top `n` raw instruction words as (word, count), descending.
+pub fn pchist_top_words(n: usize) -> Vec<(u64, u64)> {
+    let h = pchist::hist().lock().unwrap();
+    let mut top: Vec<(u64, u64)> = Vec::new();
+    for s in h.words.iter().filter(|s| s.count != 0) {
+        insert_top(&mut top, (s.word, s.count), n, |e| e.1);
+    }
+    top
+}
+
+/// Top `n` exact PCs executing one specific raw word, as (pc, count).
+pub fn pchist_top_pcs_for_word(word: u64, n: usize) -> Vec<(u64, u64)> {
+    let h = pchist::hist().lock().unwrap();
+    let mut top: Vec<(u64, u64)> = Vec::new();
+    for s in h.pcs.iter().filter(|s| s.count != 0 && s.word as u64 == word) {
+        insert_top(&mut top, (s.pc, s.count), n, |e| e.1);
+    }
+    top
+}
+
+/// Sum executed instructions whose PC lies in [start, end) — used to
+/// attribute a whole kernel function (not just one hot word) to a cost.
+pub fn pchist_count_range(start: u64, end: u64) -> (u64, u64) {
+    let h = pchist::hist().lock().unwrap();
+    let mut insns = 0u64;
+    let mut pcs = 0u64;
+    for s in h.pcs.iter().filter(|s| s.count != 0 && s.pc >= start && s.pc < end) {
+        insns += s.count;
+        pcs += 1;
+    }
+    (insns, pcs)
+}
+
+fn insert_top<T: Copy>(v: &mut Vec<T>, item: T, n: usize, key: impl Fn(&T) -> u64) {
+    if n == 0 { return; }
+    let k = key(&item);
+    let pos = v.partition_point(|e| key(e) >= k);
+    if pos < n {
+        v.insert(pos, item);
+        if v.len() > n { v.truncate(n); }
+    }
 }
 
 pub const RAM_SIZE: u64 = 0x400000;
@@ -7865,6 +8074,11 @@ impl Cpu {
             }
             Err(e) => return Err(e),
         };
+        // M137: executed-PC histogram (PI3_PCHIST). One cached flag check
+        // when off; the table update only runs when explicitly enabled.
+        if flag("PI3_PCHIST") {
+            pchist::record(pc, w);
+        }
         self.pc = pc.wrapping_add(4);
         let r = self.exec(bus, pc, w);
         self.finish_op(bus, pc, w, r)
@@ -12734,7 +12948,7 @@ fn patch_dtb_chosen(bus: &mut Bus, initrd_len: u64) {
     // for lack of SDHCI/DMA block). So root STAYS mmcblk0 (oracle
     // cmdline) and the real work is the SDHCI/DMA block path toward
     // a genuine root mount — NOT ramdisk shortcuts.
-    const BOOTARGS: &[u8] = b"earlycon=pl011,0x3f201000 console=ttyAMA0,115200 lpj=7000000 nokaslr mitigations=off nowatchdog nosoftlockup audit=0 cgroup_disable=memory ipv6.disable=1 cryptomgr.notests loglevel=8 maxcpus=1 root=/dev/mmcblk0 rootfstype=ext4 rootwait init=/bin/sh initcall_blacklist=init_kprobe_trace,init_blk_tracer,brd_init,loop_init,vchiq_driver_init,dwc_otg_driver_init,bcm2835_thermal_driver_init,bcm2835_rng_driver_init,raspberrypi_cpufreq_driver_init,bcm2835_wdt_driver_init,leds_gpio_driver_init,bcm2835_pm_driver_init,bcm2835_cpufreq_init,bcm2835_wdt_init,leds-gpio,thermal,bcm2835_thermal,gpio-fan,pwm-fan,dwc2,xhci-hcd,smsc95xx,usb_ernet,rndis_host,cdc_ether,usb-storage,sdhci-iproc,i2c-bcm2835,spi-bcm2835,bcm2835-rng,brcmstb_thermal,snd_bcm2835,vchiq,snd_pcm,snd_timer,snd,soundcore,joydev,rfkill,bcm2835_v4l2,cfg80211,rfkill_gpio\0";
+    const BOOTARGS: &[u8] = b"earlycon=pl011,0x3f201000 console=ttyAMA0,115200 lpj=7000000 nokaslr mitigations=off nowatchdog nosoftlockup audit=0 cgroup_disable=memory ipv6.disable=1 cryptomgr.notests loglevel=8 maxcpus=1 root=/dev/mmcblk0 rootfstype=ext4 rootwait init=/bin/sh initcall_blacklist=trace_eval_init,init_kprobe_trace,init_blk_tracer,brd_init,loop_init,vchiq_driver_init,dwc_otg_driver_init,bcm2835_thermal_driver_init,bcm2835_rng_driver_init,raspberrypi_cpufreq_driver_init,bcm2835_wdt_driver_init,leds_gpio_driver_init,bcm2835_pm_driver_init,bcm2835_cpufreq_init,bcm2835_wdt_init,leds-gpio,thermal,bcm2835_thermal,gpio-fan,pwm-fan,dwc2,xhci-hcd,smsc95xx,usb_ernet,rndis_host,cdc_ether,usb-storage,sdhci-iproc,i2c-bcm2835,spi-bcm2835,bcm2835-rng,brcmstb_thermal,snd_bcm2835,vchiq,snd_pcm,snd_timer,snd,soundcore,joydev,rfkill,bcm2835_v4l2,cfg80211,rfkill_gpio\0";
     // Browser-only quiet boot: suppress the ~2 MB of KERN_INFO printk
     // traffic that the page appends to #term every frame. Native triage
     // keeps loglevel=8 so its markers/diagnostics are unchanged.
