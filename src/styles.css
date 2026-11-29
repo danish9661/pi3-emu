@@ -158,6 +158,82 @@ button:disabled {
   color: #4a5a68;
 }
 
+/* pi-linux boot progress (quiet kernel: console stays short for minutes).
+   Stage/percent come from insn count, never from console text; the final
+   "shell ready" stage is gated on the real `~ #` prompt in main.js. */
+#piLinuxInfo[hidden] {
+  display: none;
+}
+
+#piProgress {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  margin-top: 8px;
+  padding: 8px 10px;
+  background: #0e141a;
+  border: 1px solid #26313c;
+  border-radius: 6px;
+  font-size: 12px;
+  color: #9fb0bf;
+}
+
+#piProgress .k {
+  color: #4a5a68;
+}
+
+#piProgress strong {
+  color: #7fd1a0;
+  font-weight: 600;
+}
+
+#piProgress code {
+  color: #cfe0ee;
+}
+
+.pi-bar {
+  display: inline-block;
+  width: 140px;
+  height: 8px;
+  background: #1c2731;
+  border: 1px solid #2d3d4c;
+  border-radius: 4px;
+  overflow: hidden;
+}
+
+#piBarFill {
+  display: block;
+  height: 100%;
+  width: 0%;
+  background: linear-gradient(90deg, #1d6f42, #4fd18b);
+  transition: width 0.3s ease;
+}
+
+#piProgress .spin {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  border: 2px solid #2d3d4c;
+  border-top-color: #4fd18b;
+  animation: pi-spin 0.8s linear infinite;
+}
+
+#piProgress.shell-ready .spin {
+  animation: none;
+  background: #4fd18b;
+  border-color: #4fd18b;
+}
+
+@keyframes pi-spin {
+  to { transform: rotate(360deg); }
+}
+
+#piLinuxInfo .hint {
+  margin: 6px 0 10px;
+}
+
 .hint {
   color: #6a7a88;
   font-size: 12px;

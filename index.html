@@ -83,6 +83,21 @@
         <span id="status">loading...</span>
       </div>
       <div id="stats"></div>
+      <!-- pi-linux only: quiet kernel boot (loglevel=1) keeps the console
+           short for minutes while initcalls run. Boot stage/progress is
+           derived from execution state; "shell ready" requires the real
+           `~ #` prompt. Hidden for every other program. -->
+      <div id="piLinuxInfo" hidden>
+        <div id="piProgress">
+          <span class="spin" id="piSpin" aria-hidden="true"></span>
+          <span class="k">boot stage</span> <strong id="piStage">kernel entry</strong>
+          <span class="k">progress</span> <span id="piPct">0%</span>
+          <span class="pi-bar"><span id="piBarFill"></span></span>
+          <span class="k">mips</span> <span id="piMips">—</span>
+          <span class="k">insns/s</span> <span id="piIps">—</span>
+        </div>
+        <div class="hint">Quiet kernel boot: the console stays short while initcalls run (billions of instructions) — watch the progress line above. <code>shell ready</code> appears only when the real <code>~ #</code> prompt arrives.</div>
+      </div>
       <div id="linuxBoot" class="hint" hidden></div>
     </main>
     <!-- Cross-origin isolation (COOP/COEP) for the qemu-wasm Linux engine's

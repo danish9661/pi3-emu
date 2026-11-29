@@ -88,6 +88,16 @@ if (progSel && linuxConfigSel) {
   progSel.addEventListener('change', syncLinuxSels);
 }
 const statsEl = document.getElementById('stats');
+// pi-linux boot progress panel (quiet kernel: #term stays short for minutes
+// while initcalls grind billions of instructions). Hidden for all other
+// programs; the stage is derived from execution state, not console text.
+const piLinuxInfo = document.getElementById('piLinuxInfo');
+const piProgressEl = document.getElementById('piProgress');
+const piStageEl = document.getElementById('piStage');
+const piPctEl = document.getElementById('piPct');
+const piBarFillEl = document.getElementById('piBarFill');
+const piMipsEl = document.getElementById('piMips');
+const piIpsEl = document.getElementById('piIps');
 const hint = document.getElementById('hint');
 const gpioPanel = document.getElementById('gpiopanel');
 const fbCanvas = document.getElementById('fbscreen');
@@ -202,6 +212,11 @@ let pwmFedTotal = 0; // drained PWM samples this boot (status + audio ring)
 // already at the prompt). Never armed during cold boot or for other guests.
 let postBootJit = false;
 let consoleTail = ''; // rolling window so `~ #` split across slices still matches
+// Boot-stage UI state. ONLY the final `shell ready` stage is gated on the
+// real prompt; everything before it is an insns-based estimate, capped at
+// 99% so the panel never claims completion early.
+let piShellReady = false;
+let piRate = { insns: 0, ms: 0, ips: 0 }; // wall-clock insns/sec sampler
 const textDec = new TextDecoder();
 
 function enablePostBootJit(reason) {
@@ -276,6 +291,59 @@ function setStatus(text) {
   status.textContent = text;
 }
 
+// pi-linux boot stage estimator. The kernel boots with loglevel=1 so #term
+// shows ~457 chars and then nothing for minutes. This estimator is driven
+// by EXECUTION state (stats.insns), never by console text — the single
+// exception is the final `shell ready` transition in takeConsole(), which
+// requires the actual `~ #` prompt. Milestones are empirical (native triage
+// + browser timing): ~20M early boot, ~2.4B init/userspace handoff, ~3B
+// shell prompt. Anchors give a piecewise-linear progress percentage.
+const PI_BOOT_ANCHORS = [
+  { n: 0, pct: 0 },
+  { n: 20e6, pct: 5 },
+  { n: 2.4e9, pct: 82 },
+  { n: 3e9, pct: 99 },
+];
+function piBootStage(n) {
+  let pct = 99;
+  for (let i = 1; i < PI_BOOT_ANCHORS.length; i++) {
+    const a = PI_BOOT_ANCHORS[i - 1], b = PI_BOOT_ANCHORS[i];
+    if (n <= b.n) {
+      const f = n <= a.n ? 0 : (n - a.n) / (b.n - a.n);
+      pct = a.pct + Math.max(0, Math.min(1, f)) * (b.pct - a.pct);
+      break;
+    }
+  }
+  let stage;
+  if (n < 1e6) stage = 'kernel entry';
+  else if (n < 20e6) stage = 'early boot';
+  else if (n < 2.4e9) {
+    // Sub-phases of the long initcall grind keep the display moving even
+    // when the console is silent for hundreds of millions of insns.
+    const phase = Math.min(9, 1 + Math.floor((n - 20e6) / 400e6));
+    stage = 'initcalls (phase ' + phase + ')';
+  } else if (n < 3e9) stage = 'mounting root';
+  else stage = 'userspace (awaiting prompt)';
+  return { stage, pct: Math.max(0, Math.min(99, pct)) };
+}
+
+function updatePiProgress(mips) {
+  if (!piLinuxInfo) return;
+  if (mode !== PI_LINUX_MODE || !pi) { piLinuxInfo.hidden = true; return; }
+  piLinuxInfo.hidden = false;
+  const info = piBootStage(stats.insns);
+  const ready = piShellReady;
+  const shownPct = ready ? 100 : info.pct;
+  if (piStageEl) piStageEl.textContent = ready ? 'shell ready' : info.stage;
+  if (piPctEl) piPctEl.textContent =
+    (shownPct < 10 ? shownPct.toFixed(1) : Math.round(shownPct)) + '%';
+  if (piBarFillEl) piBarFillEl.style.width = shownPct.toFixed(1) + '%';
+  if (piMipsEl) piMipsEl.textContent = (mips === '—') ? '—' : mips + ' MIPS';
+  if (piIpsEl) piIpsEl.textContent = piRate.ips > 0
+    ? (piRate.ips / 1e6).toFixed(1) + 'M insns/s' : '—';
+  if (piProgressEl) piProgressEl.classList.toggle('shell-ready', ready);
+}
+
 function draw(text) {
   if (!text) return;
   // M71 scrollable terminal: only autoscroll when the user is already
@@ -293,16 +361,23 @@ function takeConsole() {
   stats.chars += bytes.length;
   const text = textDec.decode(bytes);
   // The console drain is the single choke point for pi-linux output (both
-  // runSlice and the batched runSliceN land here). Detect the FIRST shell
-  // prompt and arm the wasm JIT from that point on — boot stays on the
-  // interpreter so its trajectory is unchanged.
-  // Worker mode has no main-thread PiEmu to arm (the shim has no
-  // jit_enable); the worker keeps the interpreter for the whole session.
-  if (!WORKER_MODE && mode === PI_LINUX_MODE && !postBootJit && !WASM_JIT_OFF) {
+  // runSlice and the batched runSliceN land here, and worker ticks post
+  // their bytes through here too). This is the ONLY place allowed to claim
+  // `shell ready`: the actual `~ #` prompt must have arrived. The rest of
+  // the stage/progress display comes from insns (see piBootStage).
+  // The wasm JIT arming stays main-thread-only: in worker mode the shim has
+  // no jit_enable and the worker keeps the interpreter for the session.
+  if (mode === PI_LINUX_MODE) {
     consoleTail = (consoleTail + text).slice(-128);
     if (/~ *#/.test(consoleTail)) {
       consoleTail = '';
-      enablePostBootJit('prompt');
+      if (!piShellReady) {
+        piShellReady = true;
+        try { window.__pi3ShellReady = true; } catch (_) {}
+        updatePiProgress(stats.emuMs > 0
+          ? (stats.insns / stats.emuMs / 1000).toFixed(2) : '—');
+      }
+      if (!WORKER_MODE && !postBootJit && !WASM_JIT_OFF) enablePostBootJit('prompt');
     }
   }
   return text;
@@ -763,8 +838,19 @@ function bootPiLinuxWorker() {
 
 // ---- stats ----
 function updateStats() {
-  const wall = (performance.now() - stats.wallStart) / 1000;
+  const nowMs = performance.now();
+  const wall = (nowMs - stats.wallStart) / 1000;
   const mips = stats.emuMs > 0 ? (stats.insns / stats.emuMs / 1000).toFixed(2) : '—';
+  // Wall-clock insns/sec for the progress line (the MIPS above is engine
+  // time throughput). Sampled only on throttled stats ticks; a restored
+  // snapshot reseeds piRate so the insn jump is not read as a speed spike.
+  if (mode === PI_LINUX_MODE && piRate.ms > 0) {
+    const dt = (nowMs - piRate.ms) / 1000;
+    const din = stats.insns - piRate.insns;
+    if (dt > 0 && din > 0) piRate.ips = din / dt;
+  }
+  piRate.ms = nowMs;
+  piRate.insns = stats.insns;
   let row = '';
   if (mode === SMP_MODE && smp) {
     try {
@@ -813,6 +899,8 @@ function updateStats() {
     `<span><span class="k">emu</span> ${stats.emuMs.toFixed(2)}ms</span>` +
     `<span><span class="k">wall</span> ${wall.toFixed(2)}s</span>` +
     `<span><span class="k">chars</span> ${stats.chars}</span>`;
+  if (mode === PI_LINUX_MODE) updatePiProgress(mips);
+  else if (piLinuxInfo) piLinuxInfo.hidden = true;
 }
 
 // ---- synchronous completion loops ----
@@ -1218,6 +1306,9 @@ function tapKeys(btn) {
 }
 
 async function run() {
+  // The boot-stage panel belongs to pi-linux only — hide it on every run
+  // (including the qemu-wasm `linux` iframe path below).
+  if (piLinuxInfo) piLinuxInfo.hidden = true;
   // Linux boot is handled by the qemu-wasm engine in an embedded iframe,
   // not by the pi-cpu core — bail out before initializing anything.
   if (progSel.value === LINUX_MODE) {
@@ -1245,7 +1336,10 @@ async function run() {
   pwmFedTotal = 0;
   postBootJit = false;
   consoleTail = '';
-  try { window.__pi3PostBootJit = false; } catch (_) {}
+  piShellReady = false;
+  piRate = { insns: 0, ms: 0, ips: 0 };
+  if (piLinuxInfo) piLinuxInfo.hidden = true;
+  try { window.__pi3PostBootJit = false; window.__pi3ShellReady = false; } catch (_) {}
   statsEl.textContent = '';
   try {
     await loadCore();
@@ -1431,6 +1525,11 @@ async function run() {
       // its own instance, so hide that panel in worker mode.
       snapbar.hidden = WORKER_MODE;
       if (WORKER_MODE) irqRunWorker(); else irqRun(); // keep the kernel executing across frames
+      // Show the progress panel only for this program; bootPiLinux /
+      // updateStats already filled in the first stage from current insns.
+      if (piLinuxInfo) piLinuxInfo.hidden = false;
+      updatePiProgress(stats.emuMs > 0
+        ? (stats.insns / stats.emuMs / 1000).toFixed(2) : '—');
       setStatus(WORKER_MODE
         ? `booted — pi-linux on own core — real kernel8.img executing (worker mode, progress below) — UI stays responsive`
         : `booted — pi-linux on own core — real kernel8.img executing (progress below) — Save/Restore VM skips the cold boot`
@@ -1559,11 +1658,18 @@ try {
       pi.restore_snapshot(blob);
       stats.insns = Number(pi.insns());
       stats.wallStart = performance.now();
+      // A restored VM is already at `~ #`: show the honest final stage
+      // immediately, and reseed the rate sampler so the insn jump is not
+      // mistaken for a throughput spike.
+      piShellReady = true;
+      try { window.__pi3ShellReady = true; } catch (_) {}
+      piRate = { insns: stats.insns, ms: performance.now(), ips: 0 };
       // A restored VM is already at `~ #`, so it can use the JIT straight
       // away (no cold-boot trajectory to protect).
       const jitOn = enablePostBootJit('restore');
       setStatus('RESTORED VM — cold boot skipped (not a cold boot)' +
         (jitOn ? ' — post-boot JIT active' : ''));
+      updateStats();
     } catch (e) { setStatus('Restore VM failed: ' + (e && e.message || e)); }
   });
   document.getElementById('resetSnap').addEventListener('click', async () => {
