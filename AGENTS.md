@@ -3169,8 +3169,10 @@ least-4-pair alternating A/B that actually moves the median.
   `github-pages` artifact successfully, then `actions/deploy-pages@v4`
   failed with "No artifacts named github-pages were found" /
   "Fetching artifact metadata failed" while GitHub Status was green —
-  a transient artifact-metadata race. Re-run by pushing a commit or
-  dispatching the workflow; do not change build code for it.
+  a transient artifact-metadata race. Root cause was consecutive pushes
+  with `cancel-in-progress: true` cancelling a deploy in flight; setting
+  `cancel-in-progress: false` in pages.yml made run 46244605763 deploy
+  successfully. Build code was never at fault.
 - CI (`.github/workflows/pages.yml`, deploys Pages on push to master):
   node 22 (matches local + puppeteer engines), `npm ci`, wasm-pack via
   the official installer (build.sh hard-requires it for public/pi_cpu),
