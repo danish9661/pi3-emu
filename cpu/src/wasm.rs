@@ -575,3 +575,88 @@ impl PiSmp {
         self.inner.total as f64
     }
 }
+
+/// S1 opt-in quad-core Linux session. The default `PiEmu` above is
+/// untouched: nothing constructs this type unless a host explicitly picks
+/// it. Four Cpus share ONE Bus/RAM; core 0 boots, cores 1..3 wait for the
+/// ARM spin-table word at PA 0xd8+8*c. Interpreter only — the wasm JIT's
+/// fallback imports are single-core and remain reserved for `PiEmu`.
+#[wasm_bindgen]
+pub struct PiEmu4 {
+    inner: crate::runner::Runner4,
+}
+
+#[wasm_bindgen]
+impl PiEmu4 {
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> PiEmu4 {
+        PiEmu4 { inner: crate::runner::Runner4::new() }
+    }
+
+    /// Load kernel8.img + DTB + initrd (byte slices of the committed .data)
+    /// into the shared 512M RAM and boot the primary per ARM64 protocol.
+    /// Returns the kernel entry PA.
+    pub fn load_linux(
+        &mut self,
+        kernel: &[u8],
+        dtb: &[u8],
+        initrd: &[u8],
+    ) -> Result<u32, JsValue> {
+        let entry = self.inner.load_linux(kernel, dtb, initrd)
+            .map_err(|e| JsValue::from_str(&e))?;
+        Ok(entry as u32)
+    }
+
+    /// Per-core chunk size (default 4096, the pinned size).
+    pub fn set_slice(&mut self, n: u32) {
+        self.inner.set_slice(n.max(1) as u64);
+    }
+
+    /// Virtual-time rate (instructions per second); 0 = wall clock.
+    pub fn set_vt_ips(&mut self, ips: u32) {
+        self.inner.bus.vt_ips = ips as u64;
+    }
+
+    /// Browser-only quiet boot (loglevel=1); call before `load_linux`.
+    pub fn set_quiet(&mut self, on: bool) {
+        self.inner.bus.linux_quiet = on;
+    }
+
+    /// Run up to `n` more GLOBAL instructions (summed over all cores).
+    /// Returns instructions executed; stops early on fault.
+    pub fn run(&mut self, n: u32) -> u32 {
+        // Generated blocks are never enabled for Runner4, but keep the raw
+        // fallback pointers coherent with the primary/core-0 view.
+        unsafe {
+            CUR_CPU = &mut self.inner.cpus[0] as *mut Cpu;
+            CUR_BUS = &mut self.inner.bus as *mut Bus;
+        }
+        self.inner.run(n)
+    }
+
+    /// Drain console bytes emitted by any core since the last call.
+    pub fn take_console(&mut self) -> Vec<u8> {
+        core::mem::take(&mut self.inner.bus.console)
+    }
+
+    /// Global instructions executed (exact to 2^53).
+    pub fn insns(&self) -> f64 {
+        self.inner.n as f64
+    }
+
+    /// Primary (core 0) PC for the status line.
+    pub fn pc(&self) -> u32 {
+        self.inner.cpus[0].pc as u32
+    }
+
+    /// [started*4, mpidr*4, pc*4, n*4, fault_core+1 (0 = none)].
+    /// All u32 (the wasm boundary has no u64 array ABI here).
+    pub fn state(&self) -> Vec<u32> {
+        self.inner.state()
+    }
+
+    /// First fault as a short string (the tagged core is in `state()`).
+    pub fn fault(&self) -> Option<String> {
+        self.inner.fault_string()
+    }
+}

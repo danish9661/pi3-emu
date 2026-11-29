@@ -756,3 +756,197 @@ impl SmpRunner {
         self.fault.as_ref().map(|f| format!("{:?}", f))
     }
 }
+
+// ---------------------------------------------------------------------------
+// S1: isolated opt-in 4-core path. NOTHING above this line changes: `Runner`
+// and `SmpRunner` keep their exact single-core / bare-metal-SMP behavior, and
+// no host code constructs a `Runner4` unless it explicitly asks to.
+//
+// Stage goal: ONE shared `Bus` (one RAM, one device state) with four `Cpu`s and
+// four independent `Runner`s. Per-core MMU/timer/IRQ state lives in the S0
+// banks selected by `Bus::set_active_core`; ROM state (x/sp/pc/EL/DAIF/thread
+// regs/exclusive monitor) is already per-`Cpu`. Only core 0 starts; cores 1..3
+// are released by the kernel's ARM spin-table word at PA `0xd8+8*c`.
+//
+// Chunk authority is still `Runner::run_to` — the exact function the 20M pin
+// uses. It performs that core's `sync_out`/execute/`sync_in`/IRQ actuation in
+// the pinned order, so core 0's trajectory stays byte-identical when no
+// secondary is released. `Runner4` adds NO per-core device arbitration of its
+// own: `arbitrate()` is the single hook for cross-core reconciliation and runs
+// ONCE per super-chunk, after every core's slice, not between cores.
+// ---------------------------------------------------------------------------
+
+/// Base of the ARM64 spin-table release slots (one u64 per secondary).
+pub const SPIN_TABLE_BASE: u64 = 0xd8;
+
+/// Opt-in quad-core Linux runner. Default construction is harmless; only a
+/// host that calls `load_linux` and actually runs this type enters 4-core
+/// mode. `bus.ncores` is raised to 4 by `load_linux()` below.
+pub struct Runner4 {
+    /// One run-state per core (budget left at u64::MAX — `Runner4::budget`
+    /// is the global cap).
+    pub runners: [Runner; 4],
+    pub cpus: [Cpu; 4],
+    /// The single shared address space + device state.
+    pub bus: Bus,
+    /// Sum of all cores' executed instructions.
+    pub n: u64,
+    /// Global instruction cap (never 4x).
+    pub budget: u64,
+    /// Per-core slice; default 4096 (the pinned chunk size). Hosts may set
+    /// it from argv (the 65536 pin needs that).
+    pub slice: u64,
+    pub started: [bool; 4],
+    /// First fault, tagged with the core that took it.
+    pub fault: Option<(usize, Fault)>,
+}
+
+impl Runner4 {
+    pub fn new() -> Self {
+        Runner4 {
+            runners: core::array::from_fn(|_| Runner::new()),
+            cpus: core::array::from_fn(|c| Cpu::with_core(0, c)),
+            bus: Bus::new(),
+            n: 0,
+            budget: u64::MAX,
+            slice: 4096,
+            started: [true, false, false, false],
+            fault: None,
+        }
+    }
+
+    /// Load the real kernel8.img + DTB + initrd into the shared Bus and reset
+    /// only the primary. A fresh Bus guarantees every S0 per-core bank starts
+    /// at its reset value (a previous 4-core session may have left banks
+    /// 1..3 with live MMU state). Host tunables set before the load survive.
+    /// Returns the kernel entry PA.
+    pub fn load_linux(&mut self, kernel: &[u8], dtb: &[u8], initrd: &[u8]) -> Result<u64, String> {
+        let vt = self.bus.vt_ips;
+        let quiet = self.bus.linux_quiet;
+        self.bus = Bus::new();
+        self.bus.vt_ips = vt;
+        self.bus.linux_quiet = quiet;
+        self.bus.ncores = 4;
+        self.bus.set_active_core(0);
+        let entry = crate::load_linux(&mut self.bus, kernel, dtb, initrd)?;
+        self.runners = core::array::from_fn(|_| {
+            let mut r = Runner::new();
+            r.slice = self.slice;
+            r
+        });
+        self.cpus = core::array::from_fn(|c| {
+            let mut cpu = Cpu::with_core(if c == 0 { entry } else { 0 }, c);
+            if c == 0 {
+                // Exact single-core boot reset (triage.rs / PiEmu::load_linux).
+                cpu.linux_reset(entry, crate::LINUX_DTB_PA, 0x1FFF_FFF0);
+            }
+            cpu
+        });
+        self.n = 0;
+        self.started = [true, false, false, false];
+        self.fault = None;
+        Ok(entry)
+    }
+
+    /// Set the per-core chunk size (also pushed into each core's Runner).
+    pub fn set_slice(&mut self, slice: u64) {
+        self.slice = slice.max(1);
+        for r in &mut self.runners {
+            r.slice = self.slice;
+        }
+    }
+
+    /// ONE arbitration point per super-chunk, AFTER all four slices. In S1
+    /// the shared Bus IS the single device authority, so no cross-core
+    /// mirroring is needed yet. Kept as the sole hook a later stage extends
+    /// (spin-table publication, shared interrupt distribution, etc.). Never
+    /// call it between cores: `Runner::run_to` already owns each core's
+    /// pinned sync_out/sync_in order.
+    #[inline(always)]
+    fn arbitrate(&mut self) {}
+
+    /// ARM spin-table release: the kernel writes the secondary entry PC as
+    /// a 64-bit word at `SPIN_TABLE_BASE + 8*c`. Checked at super-chunk
+    /// boundaries only (never mid-slice), so a release is observed at the
+    /// same guest points as real firmware.
+    fn check_release(&mut self) {
+        for c in 1..4 {
+            if self.started[c] {
+                continue;
+            }
+            let entry = self.bus.mem_u64_dbg_pub(SPIN_TABLE_BASE + 8 * c as u64);
+            if entry == 0 {
+                continue;
+            }
+            // Secondary boot protocol: x0..x3 = 0 (no DTB for secondaries),
+            // EL2 with DAIF masked, own stack/thread registers. `linux_reset`
+            // supplies all of that except the affinity.
+            let sp = 0x1FFF_FFF0u64 - 0x1_0000 * c as u64;
+            let cpu = &mut self.cpus[c];
+            cpu.linux_reset(entry, 0, sp);
+            cpu.set_linux_core(c);
+            cpu.sp_el0 = 0;
+            cpu.tpidr_el1 = 0;
+            cpu.tpidr_el0 = 0;
+            cpu.tpidrro_el0 = 0;
+            self.started[c] = true;
+        }
+    }
+
+    /// Advance until global `n` reaches `target` (capped by `budget`), or a
+    /// core faults. Round-robin one `slice` per started core per super-chunk.
+    /// A parked core consumes zero instructions and is never switched into.
+    pub fn run_to(&mut self, target: u64) -> u32 {
+        let start = self.n;
+        let cap = target.min(self.budget);
+        while self.n < cap && self.fault.is_none() {
+            // Check BEFORE the slices: a release written by core 0's last
+            // chunk is visible to the secondary at the very next boundary.
+            self.check_release();
+            for c in 0..4 {
+                if !self.started[c] || self.n >= cap {
+                    continue;
+                }
+                // Select this core's S0 bank BEFORE run_to: its pre-chunk
+                // sync_out and IRQ predicates read scalar shims. `Cpu::step`
+                // would also do it, but only after sync_out has run.
+                self.bus.set_active_core(c);
+                let m = self.slice.min(cap - self.n);
+                let r = &mut self.runners[c];
+                let cpu = &mut self.cpus[c];
+                let before = r.n;
+                r.run_to(cpu, &mut self.bus, before + m);
+                self.n += r.n - before;
+                if let Some(f) = r.fault.take() {
+                    self.fault = Some((c, f));
+                    break;
+                }
+            }
+            // ONE arbitration per super-chunk, never per core (see above).
+            self.arbitrate();
+        }
+        (self.n - start) as u32
+    }
+
+    /// Run up to `n` more global instructions (wasm/browser surface).
+    pub fn run(&mut self, n: u32) -> u32 {
+        let target = self.n.saturating_add(n as u64);
+        self.run_to(target)
+    }
+
+    pub fn fault_string(&self) -> Option<String> {
+        self.fault.as_ref().map(|(_, f)| format!("{:?}", f))
+    }
+
+    /// Compact status: [started*4, mpidr*4 (low32), pc*4 (low32),
+    /// n*4 (low32), fault_core+1 (0 = none)].
+    pub fn state(&self) -> Vec<u32> {
+        let mut v = Vec::with_capacity(17);
+        v.extend(self.started.iter().map(|&s| s as u32));
+        v.extend(self.cpus.iter().map(|c| c.mpidr as u32));
+        v.extend(self.cpus.iter().map(|c| c.pc as u32));
+        v.extend(self.runners.iter().map(|r| r.n as u32));
+        v.push(self.fault.map(|(c, _)| (c + 1) as u32).unwrap_or(0));
+        v
+    }
+}
