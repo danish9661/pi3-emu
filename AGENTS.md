@@ -3368,6 +3368,10 @@ mmu-tlb 18/18; 20M pin and default snapshot untouched.
 - JIT tuning by evidence: hot threshold 32, region cap 24 blocks, chain cap 128 were measured against the fallback histogram / insns-per-call; none produced a ≥10% median A/B improvement, so all constants stay unchanged (revert-on-zero).
 - Snapshot Runner layout tripwire updated 304 → 376 bytes on wasm (JIT verify bookkeeping lives in `Option<JitWasm>` and is skipped in snapshots); wire format v3 unchanged and `PI3_SNAP_CHECK=1` still reports the committed blob byte-identical.
 
+### M144 — terminal ANSI/control rendering fixed
+
+`#term` previously appended raw console bytes, so busybox `ls` colours and the shell's backspace line-editing leaked `ESC[1;34m`, `ESC[J` and `\b` into the log. `draw()` now uses a 4-state parser (ground/ESC/CSI/OSC) with cross-slice buffering: printable cells build a mutable line committed on `\n`; `\b`/DEL move the cursor; `\r` resets it; CSI SGR maps to `.ansi-*` spans; `K`/`J`/`D`/`C`/`H`/`f` are handled; unknown sequences are dropped, never shown. `textContent` stays plain text for Copy Log and `~ #` detection; node count capped at 2000. `src/styles.css` adds colour classes. Verified: `test/term-ansi.mjs` 18/18 (including split-one-byte console drains), `pw-pi-linux` 8/8, `pw-verify` 29/29, snapshot E2E ok, worker mode ok, `vite build` clean.
+
 ## Key risks (M49: unicorn retired — the first two risks below are closed)
 
 - ~~Core patch (Phase 1) is the big unknown~~ CLOSED by the M49 removal:

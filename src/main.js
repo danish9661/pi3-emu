@@ -435,21 +435,207 @@ function updatePiProgress(mips) {
   if (piProgressEl) piProgressEl.classList.toggle('shell-ready', ready);
 }
 
-// Append a DOM node (text or a styled emulator note) while honouring the
-// user's scroll position. Using appendChild instead of `textContent +=`
-// keeps styled spans intact across later guest output.
+// Append a DOM node (a styled emulator note) while honouring the user's
+// scroll position. Guest output goes through the ANSI renderer below; only
+// the labelled `[pi3 boot] shell ready` line still needs a styled node.
 function appendTermNode(node) {
   term.appendChild(node);
   if (termStick) term.scrollTop = term.scrollHeight;
+  trimTermNodes();
+}
+
+// ---- minimal streaming ANSI terminal -----------------------------------
+// Console bytes used to be appended verbatim to #term.textContent, so
+// busybox's colour SGR codes and ash's `ESC[J` erases showed up as raw
+// `\u001b[J` text in the log. This renderer keeps ONE mutable current line
+// (so \b, \r and CSI cursor moves can edit it) and commits it to the DOM on
+// \n. Unsupported CSI/OSC sequences are DROPPED, never emitted as text, and
+// parser state lives across draw() calls so a split ESC/CSI is buffered at
+// a slice boundary instead of being rendered twice.
+const TERM_MAX_LINES = 2000;          // bound the flowing log (oldest first)
+const TERM_GROUND = 0, TERM_ESC = 1, TERM_CSI = 2, TERM_OSC = 3;
+const vt = {
+  cells: [],        // [{ ch, cls }] for the uncommitted current line
+  col: 0,           // next write column, in characters
+  bold: false,      // SGR bold state
+  color: '',        // SGR colour class ('' = default)
+  state: TERM_GROUND,
+  buf: '',          // CSI/OSC parameter buffer (bounded)
+  cr: false,        // \r immediately before \n: keep CRLF in textContent
+  node: null,       // DOM node holding the current line
+};
+
+function trimTermNodes() {
+  while (term.childNodes.length > TERM_MAX_LINES && term.firstChild) {
+    // Never evict the live current line (it is always the last child).
+    if (term.firstChild === vt.node) break;
+    term.removeChild(term.firstChild);
+  }
+}
+
+function termEnsureNode() {
+  if (!vt.node) {
+    vt.node = document.createElement('span');
+    term.appendChild(vt.node);
+    trimTermNodes();
+  }
+  return vt.node;
+}
+
+function termClass() {
+  if (vt.bold && vt.color) return 'ansi-bold ' + vt.color;
+  return vt.bold ? 'ansi-bold' : vt.color;
+}
+
+function termBuildFrag() {
+  const frag = document.createDocumentFragment();
+  let run = '', runCls = null;
+  const flush = () => {
+    if (!run) return;
+    if (runCls) {
+      const span = document.createElement('span');
+      span.className = runCls;
+      span.textContent = run;
+      frag.appendChild(span);
+    } else {
+      frag.appendChild(document.createTextNode(run));
+    }
+    run = '';
+  };
+  for (const cell of vt.cells) {
+    if (cell.cls !== runCls) { flush(); runCls = cell.cls; }
+    run += cell.ch;
+  }
+  flush();
+  return frag;
+}
+
+function termRenderCurrent() {
+  if (!vt.node) return;
+  vt.node.replaceChildren(termBuildFrag());
+  if (termStick) term.scrollTop = term.scrollHeight;
+}
+
+// Commit the current line with its newline. CRLF is preserved verbatim so
+// existing textContent checks (e.g. MicroPython's `\r\n2\r\n`) keep working.
+function termCommitLine(newline) {
+  const frag = termBuildFrag();
+  frag.appendChild(document.createTextNode(newline));
+  termEnsureNode().replaceChildren(frag);
+  vt.node = null;
+  vt.cells = [];
+  vt.col = 0;
+  vt.cr = false;
+  if (termStick) term.scrollTop = term.scrollHeight;
+}
+
+function termSgr(params) {
+  let bold = vt.bold, color = vt.color;
+  const tokens = params.split(';');
+  for (const token of tokens) {
+    const p = token === '' ? 0 : parseInt(token, 10);
+    if (!Number.isFinite(p)) continue; // unknown SGR: ignore, never render
+    if (p === 0) { bold = false; color = ''; }
+    else if (p === 1) bold = true;
+    else if (p === 22) bold = false;
+    else if (p === 39) color = '';
+    else if (p === 31) color = 'ansi-red';
+    else if (p === 32) color = 'ansi-green';
+    else if (p === 33) color = 'ansi-yellow';
+    else if (p === 34) color = 'ansi-blue';
+    else if (p === 36) color = 'ansi-cyan';
+  }
+  vt.bold = bold;
+  vt.color = color;
+}
+
+// `seq` is the CSI body (parameters + final byte). Only the handful of
+// sequences busybox actually emits are honoured; everything else is a no-op.
+function termCsi(seq) {
+  const final = seq.slice(-1);
+  const params = seq.slice(0, -1);
+  const n = parseInt(params, 10);
+  const amount = Number.isFinite(n) && n > 0 ? n : 1;
+  if (final === 'm') termSgr(params);
+  else if (final === 'K' || final === 'J') {
+    // ESC[K / ESC[J / ESC[0J / ESC[2J: erase from the cursor to line end.
+    // The log has no addressable screen, so only the current line is edited.
+    if (vt.col < vt.cells.length) vt.cells.length = vt.col;
+  } else if (final === 'D') vt.col = Math.max(0, vt.col - amount);
+  else if (final === 'C') vt.col = Math.min(vt.cells.length, vt.col + amount);
+  else if (final === 'H' || final === 'f') vt.col = 0; // home (rows ignored)
+  // Unknown CSI (cursor-up, save/restore, ?25h, colours 38;5, ...): dropped.
 }
 
 function draw(text) {
   if (!text) return;
-  // M71 scrollable terminal: only autoscroll when the user is already
-  // near the bottom (termStick). Before this, every slice forced
-  // scrollTop=scrollHeight — during pi-linux's rAF loop that fires
-  // every frame, so scrolling up snapped straight back down.
-  appendTermNode(document.createTextNode(text));
+  const s = String(text);
+  let changed = false;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    const code = s.charCodeAt(i);
+    if (vt.state === TERM_ESC) {
+      vt.state = TERM_GROUND;
+      if (ch === '[') { vt.state = TERM_CSI; vt.buf = ''; }
+      else if (ch === ']') { vt.state = TERM_OSC; vt.buf = ''; }
+      continue; // lone/unknown ESC: drop it and the sequence introducer
+    }
+    if (vt.state === TERM_CSI) {
+      if (code >= 0x40 && code <= 0x7e) {
+        termCsi(vt.buf + ch);
+        vt.state = TERM_GROUND;
+        vt.buf = '';
+        changed = true;
+      } else if (vt.buf.length < 32) vt.buf += ch;
+      continue;
+    }
+    if (vt.state === TERM_OSC) {
+      if (ch === '\u0007') { vt.state = TERM_GROUND; vt.buf = ''; }
+      else if (ch === '\u001b') { vt.state = TERM_ESC; vt.buf = ''; }
+      else if (vt.buf.length < 256) vt.buf += ch;
+      continue;
+    }
+    if (code === 0x1b) { vt.state = TERM_ESC; continue; }
+    if (ch === '\r') { vt.col = 0; vt.cr = true; changed = true; continue; }
+    if (ch === '\n') { termCommitLine(vt.cr ? '\r\n' : '\n'); continue; }
+    if (ch === '\b' || code === 0x7f) {
+      if (vt.col > 0) vt.col--;
+      vt.cr = false;
+      changed = true;
+      continue;
+    }
+    if (code < 0x20) continue; // other control bytes: drop
+    termEnsureNode();
+    const cell = { ch, cls: termClass() };
+    if (vt.col < vt.cells.length) vt.cells[vt.col] = cell;
+    else vt.cells.push(cell);
+    vt.col++;
+    vt.cr = false;
+    changed = true;
+  }
+  if (changed) termRenderCurrent();
+}
+
+function resetTermRenderer() {
+  vt.cells = [];
+  vt.col = 0;
+  vt.bold = false;
+  vt.color = '';
+  vt.state = TERM_GROUND;
+  vt.buf = '';
+  vt.cr = false;
+  vt.node = null;
+  term.textContent = '';
+}
+
+// Non-rAF guests (shell) used to edit `term.textContent` directly on
+// Backspace, which bypassed the line model. Route it through the renderer.
+function termBackspace() {
+  if (!vt.node) return;
+  vt.col = Math.max(0, Math.min(vt.col, vt.cells.length) - 1);
+  if (vt.col < vt.cells.length) vt.cells.splice(vt.col, 1);
+  vt.cr = false;
+  termRenderCurrent();
 }
 
 function resetPiBootLog() {
@@ -482,8 +668,10 @@ function logPiBootLine(stage, mips, minGap) {
   const prev = term.textContent || '';
   if (prev.length + line.length + 1 > PI_BOOT_LOG_TERM_MAX) return false;
   // Guest chunks need not end at a line boundary — start our own line.
-  if (prev && !/\n$/.test(prev)) appendTermNode(document.createTextNode('\n'));
-  appendTermNode(document.createTextNode(line));
+  // Feed through the terminal renderer so the current-line model stays in
+  // sync with the DOM (a direct append would leave a stale editor line).
+  if (prev && !/\n$/.test(prev)) draw('\n');
+  draw(line);
   piBootLog.count++;
   piBootLog.lastN = n;
   piBootLog.lastStage = stage;
@@ -495,7 +683,7 @@ function logPiShellReady(restored) {
   piBootLog.shellReadyLogged = true;
   if (!pi || (mode !== PI_LINUX_MODE && mode !== PI_LINUX_SMP_MODE)) return;
   const prev = term.textContent || '';
-  if (prev && !/\n$/.test(prev)) appendTermNode(document.createTextNode('\n')); // start on a fresh line
+  if (prev && !/\n$/.test(prev)) draw('\n'); // start on a fresh line (commits the editor line)
   const line = document.createElement('span');
   line.className = 'pi-boot-line';
   line.appendChild(document.createTextNode('[pi3 boot] shell ready ('));
@@ -1785,9 +1973,7 @@ function handleKey(e) {
   if (mode === SMP_MODE || mode === FB_MODE) return;
   if (e.key === 'Backspace') {
     e.preventDefault();
-    if (term.textContent.length > 0) {
-      term.textContent = term.textContent.slice(0, -1);
-    }
+    termBackspace(); // edit the rendered current line, not raw textContent
     draw(guestKey(0x7f)); // guest unwrites its own line buffer
     return;
   }
@@ -1820,7 +2006,7 @@ function tapKeys(btn) {
   if (action === 'enter') {
     draw(guestKey(13));
   } else if (action === 'bs') {
-    if (term.textContent.length > 0) term.textContent = term.textContent.slice(0, -1);
+    termBackspace();
     draw(guestKey(0x7f));
   } else {
     for (const ch of btn.dataset.keys) draw(guestKey(ch.charCodeAt(0)));
@@ -1850,7 +2036,7 @@ async function run() {
   if (linuxFrameEl) linuxFrameEl.hidden = true;
   const linuxBootEl = document.getElementById('linuxBoot');
   if (linuxBootEl) linuxBootEl.hidden = true;
-  term.textContent = '';
+  resetTermRenderer(); // clear DOM AND the ANSI line/parser state
   gpioPanel.hidden = true;
   fbCanvas.hidden = true;
   cardbar.hidden = true;

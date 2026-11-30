@@ -60,6 +60,17 @@ h1 {
   font-weight: 600;
 }
 
+/* Guest SGR colours from the minimal ANSI renderer in main.js. Busybox
+   `ls --color` and ash's line editor emit these; unsupported sequences are
+   dropped rather than shown as text, so these spans are the only styling
+   applied to guest output. */
+.ansi-bold { font-weight: 700; }
+.ansi-red { color: #ff7676; }
+.ansi-green { color: #7fd1a0; }
+.ansi-yellow { color: #e5c07b; }
+.ansi-blue { color: #79b8ff; }
+.ansi-cyan { color: #62d5df; }
+
 .bar {
   display: flex;
   align-items: center;
