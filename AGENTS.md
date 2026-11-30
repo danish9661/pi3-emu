@@ -3372,6 +3372,10 @@ mmu-tlb 18/18; 20M pin and default snapshot untouched.
 
 `#term` previously appended raw console bytes, so busybox `ls` colours and the shell's backspace line-editing leaked `ESC[1;34m`, `ESC[J` and `\b` into the log. `draw()` now uses a 4-state parser (ground/ESC/CSI/OSC) with cross-slice buffering: printable cells build a mutable line committed on `\n`; `\b`/DEL move the cursor; `\r` resets it; CSI SGR maps to `.ansi-*` spans; `K`/`J`/`D`/`C`/`H`/`f` are handled; unknown sequences are dropped, never shown. `textContent` stays plain text for Copy Log and `~ #` detection; node count capped at 2000. `src/styles.css` adds colour classes. Verified: `test/term-ansi.mjs` 18/18 (including split-one-byte console drains), `pw-pi-linux` 8/8, `pw-verify` 29/29, snapshot E2E ok, worker mode ok, `vite build` clean.
 
+### M145 note — wasm branch hints measured, reverted
+
+Implemented spec-correct `metadata.code.branch_hint` on generated JIT modules (cold fallback/bail arms unlikely, hot uTLB-hit/backward branches likely; runtime toggle + counters, zero bytes when off). Validation was clean: 18,022 modules carried the section with 0 compile failures, `PI3_JIT_VERIFY=1 + PI3_BRANCH_HINT=1` gave 11/11 differential and 11,524 replays / 0 mismatches. But 8 alternating A/B pairs on the post-boot pi-linux shell measured **median 1.010×** (plain 9.56 vs hinted 9.54 MIPS) — far below the ≥10% gate. REVERTED; do not retry branch hints on the current region JIT (tiny modules entered via `call_indirect`, so V8's layout benefit does not materialize here). Full battery on the clean tree: smoke 25/25, fuzzer 1218/1218 both modes, simd 309/309, mmu-tlb 18/18, snapshot roundtrip + `PI3_SNAP_CHECK` reproducible, wasm-jit-diff 11/11, vite build clean.
+
 ## Key risks (M49: unicorn retired — the first two risks below are closed)
 
 - ~~Core patch (Phase 1) is the big unknown~~ CLOSED by the M49 removal:
